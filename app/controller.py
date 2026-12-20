@@ -680,6 +680,27 @@ class OnDemandCandidate:
     # the flat 2-5 min denial cadence forever.  Reset on any grant or routine
     # denial.  See main._grant_and_admit and _error_retry_at.
     lease_error_count: int = 0
+    # How many reservations granted for this pod have been given back unused --
+    # a compensating cancel that landed -- or found already cancelled when the
+    # app answered the ask.  Each ask carries its own idempotency key (see
+    # lease_key), because the app answers a replayed key with the reservation it
+    # first created for it, *even once that is cancelled*: a pod admitted under
+    # it would run with no live guarantee, a preemption victim from its first
+    # tick.  In memory, so a restart counts from 0 again; a replay then returns
+    # the cancelled reservation, which moves the count on (main._grant_and_admit).
+    lease_attempt: int = 0
+
+    @property
+    def lease_key(self) -> str:
+        """The idempotency key of this candidate's next ask: the pod UID, then
+        ``<uid>.<n>`` once *n* reservations granted for it have been cancelled.
+
+        The admission dry run's ``pod_uid`` is the same value, as the contract
+        requires.
+        """
+        if self.lease_attempt == 0:
+            return self.pod_uid
+        return f"{self.pod_uid}.{self.lease_attempt}"
     # What this pod's owner has already been told is *not* kept here: it lives
     # in ControllerState.pending_status, keyed by pod uid, so the story survives
     # the pod moving off the candidate list (onto the reserved queue, or onto no

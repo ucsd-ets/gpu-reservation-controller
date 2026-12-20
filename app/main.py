@@ -1412,7 +1412,10 @@ async def _preflight_with_fit(
         return _PREFLIGHT_RETRY, None, None
 
     ask = OnDemandAdmissionCandidate(
-        pod_uid=uid,
+        # The create's idempotency key, which the contract has this equal: the
+        # pod UID, or "<uid>.<n>" once a reservation granted for it has been
+        # cancelled (OnDemandCandidate.lease_key).
+        pod_uid=candidate.lease_key,
         # Evidence about the pod, alongside the ask itself.  The creation time is
         # the candidate's own FIFO key, so the app orders by exactly what the
         # controller orders by; the annotations come off *fresh_pod* rather than
@@ -2767,7 +2770,7 @@ async def _grant_and_admit(
                 group_name=ask.group_name,
                 gpu_class_id=ask.gpu_class_id,
                 gpu_count=ask.gpu_count,
-                idempotency_key=uid,
+                idempotency_key=ask.pod_uid,
                 notes=f"best-effort admission for pod {pod_ref}",
             )
         )
@@ -2779,7 +2782,7 @@ async def _grant_and_admit(
                 gpu_class_id=ask.gpu_class_id,
                 gpu_count=ask.gpu_count,
                 duration_seconds=ask.duration_seconds,
-                idempotency_key=uid,
+                idempotency_key=ask.pod_uid,
                 notes=f"on-demand lease for pod {pod_ref}",
             )
         )
@@ -2841,6 +2844,21 @@ async def _grant_and_admit(
     candidate.lease_error_count = 0
     candidate.awaiting_capacity = False
     lease = attempt.reservation
+    if lease.status != "active":
+        # A replayed key: the app answered with the reservation it first
+        # created for this key, which has since been cancelled -- by this
+        # controller's compensating cancel in a lifetime that has not kept the
+        # count (a restart), or by someone else.  Admitting the pod under it
+        # would run it with no live guarantee, so the next ask carries a key of
+        # its own instead, soon: nothing is wrong with the ask itself.
+        candidate.lease_attempt += 1
+        candidate.next_attempt_at = _short_retry_at(now)
+        log.info("%s", kv(
+            event="lease.stale_replay", rid=lease.id, ns=candidate.pod_namespace,
+            pod=candidate.pod_name, poduid=ask.pod_uid,
+            detail=f"reservation is {lease.status}; asking again under a new key",
+        ))
+        return False
     log.info("%s", kv(
         event="lease.granted", rid=lease.id, ns=candidate.pod_namespace,
         pod=candidate.pod_name, clabel=candidate.gpu_class_label,
@@ -2871,7 +2889,13 @@ async def _grant_and_admit(
                 ns=candidate.pod_namespace, pod=candidate.pod_name,
                 detail="issuing compensating cancel",
             ))
-            await client.cancel_reservation(lease.id, "controller-revoked")
+            if await client.cancel_reservation(lease.id, "controller-revoked"):
+                # The key now names a cancelled reservation, which the app
+                # would hand back to a replay of it: the next ask needs its own.
+                # Only when the cancel landed -- if it did not, the lease is
+                # still live, and replaying the key is how the next attempt
+                # gets it back rather than leaving it charged and unused.
+                candidate.lease_attempt += 1
             state.reservations = [r for r in state.reservations if r.id != lease.id]
 
     if admitted_queue:
@@ -2880,7 +2904,9 @@ async def _grant_and_admit(
         # already released it) — either way the candidate is done.
         return True
     # Budget-full or a transient patch error: keep the candidate, which will
-    # request a fresh lease on its next attempt.
+    # request a fresh lease on its next attempt (under a new key, when the
+    # compensating cancel landed; under the same one, getting the still-live
+    # lease back, when it did not).
     candidate.next_attempt_at = _jittered_retry_at(now)
     return False
 
@@ -2934,8 +2960,12 @@ def _map_granted_uids(ready: list[_Ready], granted: list[str]) -> list[str]:
     admit a pod it did not independently deem eligible this round.  The order
     is the app's and is kept -- it is the ranking -- and a uid repeated is
     granted once, where it first appears.
+
+    The uids are the asks' ``pod_uid`` -- each candidate's lease key, which is
+    its pod UID until a reservation granted for it has been cancelled -- so
+    that is what the result holds, and what the batch looks a grant up by.
     """
-    offered = {r.uid for r in ready}
+    offered = {r.ask.pod_uid for r in ready}
     result: list[str] = []
     for uid in granted:
         if uid not in offered:
@@ -3009,8 +3039,9 @@ async def _run_ondemand_admission_once(
 
     # Default: grant every candidate that was due, in creation order.  When
     # delegation is enabled and the app answers, its order and its withholds
-    # win; an empty answer is respected (grant none this round).
-    granted = [r.uid for r in ready if r.due]
+    # win; an empty answer is respected (grant none this round).  Both are in
+    # the asks' own keys (ask.pod_uid), which is what the app answers in.
+    granted = [r.ask.pod_uid for r in ready if r.due]
     withheld: dict[str, AdmissionWithheld] = {}
     answered = False
     if config.ondemand_delegate_admission:
@@ -3025,25 +3056,26 @@ async def _run_ondemand_admission_once(
                 candidates=len(ready),
             ))
 
-    by_uid = {r.uid: r for r in ready}
-    for uid in granted:
-        r = by_uid[uid]
+    by_key = {r.ask.pod_uid: r for r in ready}
+    for key in granted:
+        r = by_key[key]
         if await _hold_on_fit(
-            state, config, uid, r.candidate, r.fit, datetime.now(timezone.utc),
+            state, config, r.uid, r.candidate, r.fit, datetime.now(timezone.utc),
         ):
             r.candidate.awaiting_capacity = False
             continue
-        if await _grant_and_admit(state, client, config, uid, r.candidate, r.ask):
-            state.remove_ondemand_candidate(uid)
+        if await _grant_and_admit(state, client, config, r.uid, r.candidate, r.ask):
+            state.remove_ondemand_candidate(r.uid)
 
     if not answered:
         return
     deferred_at = datetime.now(timezone.utc)
     granted_set = set(granted)
     for r in ready:
-        if r.uid not in granted_set:
+        if r.ask.pod_uid not in granted_set:
             await _handle_withheld(
-                config, state, r.uid, r.candidate, withheld.get(r.uid), deferred_at,
+                config, state, r.uid, r.candidate, withheld.get(r.ask.pod_uid),
+                deferred_at,
             )
 
 
@@ -3126,8 +3158,9 @@ async def _teardown_ondemand_lease(
 ) -> bool:
     """Cancel the JIT on-demand lease backing *pod* when the pod has gone away.
 
-    A JIT lease exists solely to cover one pod (its ``idempotency_key`` is the
-    pod's UID), so once that pod terminates (clean exit / crash), is deleted, or
+    A JIT lease exists solely to cover one pod (its ``idempotency_key`` is
+    derived from the pod's UID), so once that pod terminates (clean exit /
+    crash), is deleted, or
     is preempted, the lease is no longer needed and should be released back to
     the app — otherwise it keeps holding capacity and accruing SU until it
     naturally expires.

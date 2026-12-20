@@ -890,8 +890,20 @@ delegation on, every candidate **waiting for capacity** whatever its cooldown
 - **Grant** (`_grant_and_admit`, per granted pod, **in the app's order**, each
   judged first by guards 4 and 5 again — `_hold_on_fit`): calls `POST /api/reservations`
   with `on_demand=True` (the app relaxes policy limits — SU, caps, minimum
-  duration — never physical calendar capacity), **idempotent by the pod's UID**
-  (`idempotency_key`).  The client returns a `LeaseAttempt` carrying the HTTP
+  duration — never physical calendar capacity), **idempotent by the ask's own
+  key** (`idempotency_key`): the pod's UID, then `<uid>.<n>` once *n*
+  reservations granted for it have been cancelled (`OnDemandCandidate.lease_key`;
+  the admission dry run's `pod_uid` is the same value).  A key per attempt is
+  what the contract asks for, and what stops a pod being admitted under a
+  cancelled reservation: the app answers a replayed key with the reservation it
+  first created for it *even once that is cancelled*, so a pod whose lease the
+  controller had to give back used to get the cancelled row on its next attempt
+  and run under it with no live guarantee.  The count moves on when a
+  compensating cancel **lands** (one that fails leaves the lease live, and
+  replaying its key is how the next attempt gets it back), and when a create's
+  answer is not `active` at all — a stale replay, `lease.stale_replay`, after a
+  restart has lost the in-memory count; the pod is then not admitted, and asks
+  again within a minute.  The client returns a `LeaseAttempt` carrying the HTTP
   status, because the two non-grant cases need different handling: a **409**
   (the app's refusal of the ask) or a network/5xx failure is routine, logs
   `lease.denied` at INFO, and cools the candidate down 2–5 min;
@@ -1018,8 +1030,8 @@ is unaffected because it merges deltas (`apply_push_to_active`) instead of
 replacing.
 
 **Lease teardown when the pod goes away** (`main._teardown_ondemand_lease`): a
-JIT lease exists solely to cover one pod (its `idempotency_key` is the pod's
-UID), so once that pod terminates on its own (Succeeded/Failed), is deleted, or
+JIT lease exists solely to cover one pod (its `idempotency_key` is derived from
+the pod's UID), so once that pod terminates on its own (Succeeded/Failed), is deleted, or
 is preempted, the lease is no longer needed and the controller cancels it
 (`POST /api/reservations/{id}/cancel`, `reason="pod-terminated"`), releasing the
 capacity and stopping SU accrual instead of letting the lease linger until it

@@ -408,9 +408,12 @@ class ReservationClient:
     ) -> LeaseAttempt:
         """Request a JIT on-demand booking — a *guaranteed*, SU-charged lease.
 
-        Idempotent by ``req.idempotency_key`` (the admitting pod's UID): the
-        app returns the original reservation for a repeated key rather than a
-        duplicate, so the caller can safely retry with the same request.
+        Idempotent by ``req.idempotency_key`` (the admitting pod's UID, or
+        ``<uid>.<n>`` for a later attempt): the app returns the original
+        reservation for a repeated key rather than a duplicate -- *including*
+        once that reservation is cancelled, which is why the caller checks the
+        answer's status and moves to a new key after giving a lease back
+        (``main._grant_and_admit``).
         """
         return await self._post_reservation_create(req)
 
