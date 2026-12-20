@@ -87,12 +87,6 @@ jobs:
           # The defect rank 11 was about: an unqualified repository silently
           # becoming a docker.io/library reference.
           grep -q 'image: "ghcr.io/' /tmp/rendered-defaults.yaml
-          # The admission policy is opt-in: a default install must not refuse
-          # any pod.
-          if grep -q 'kind: ValidatingAdmissionPolicy' /tmp/rendered-defaults.yaml; then
-            echo "::error::the admission policy renders by default"
-            exit 1
-          fi
 
       # The optional blocks are empty by default, so the render above proves
       # nothing about them. imagePullSecrets in particular is new and is exactly
@@ -121,6 +115,16 @@ jobs:
           grep -qx 'kind: ValidatingAdmissionPolicy' /tmp/rendered-full.yaml
           grep -qx 'kind: ValidatingAdmissionPolicyBinding' /tmp/rendered-full.yaml
           grep -q 'not-exempt-group' /tmp/rendered-full.yaml
+
+      # The admission policy is opt-in: a default install must not refuse any
+      # pod. The render with the optional blocks above shows it does render
+      # when asked.
+      - name: Admission policy is off by default
+        run: |
+          if grep -q 'kind: ValidatingAdmissionPolicy' /tmp/rendered-defaults.yaml; then
+            echo "::error::the admission policy renders by default"
+            exit 1
+          fi
 
       # The chart's one `required` guard. Asserting it fires keeps it from
       # decaying into a default that silently deploys a controller pointed at
