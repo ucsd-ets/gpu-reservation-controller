@@ -90,6 +90,7 @@ def _state_with(res_id: int, *, start_utc: datetime, end_utc: datetime, in_list:
                 res_id, start_utc=start_utc, end_utc=end_utc,
                 kind="on_demand", gpu_class_id=GPU_CLASS_ID,
                 gpu_class_label=GPU_CLASS_LABEL, gpu_count=2, username=USERNAME,
+                with_user=True,  # the app returns a lease with its owner
             )
         ]
     state.gpu_class_labels = {GPU_CLASS_ID: GPU_CLASS_LABEL}

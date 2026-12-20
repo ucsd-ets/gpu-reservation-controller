@@ -125,6 +125,7 @@ def _lease(
     start_utc: datetime = TWO_PM,
     end_utc: datetime = HALF_PAST,
     gpu_count: int = 1,
+    username: str = USERNAME,
 ):
     """A JIT on-demand lease (open at NOW, so the pod is within its guarantee)."""
     return reservation(
@@ -135,6 +136,7 @@ def _lease(
         with_user=True,
         gpu_count=gpu_count,
         gpu_class_label=GPU_CLASS_LABEL,
+        username=username,
     )
 
 
@@ -182,6 +184,13 @@ class TestPlanOndemandMerges:
         pod = _view("p1", reservation_id=100, gpu_count=1)
         plan = state.plan_ondemand_merges([pod], NOW)
         assert len(plan) == 1 and plan[0][1].id == 200
+
+    def test_a_lease_another_user_holds_is_never_merged(self):
+        # Merging retires the lease the pod names; one held by someone else is
+        # not the pod's to retire, though the pod's owner has an open booking.
+        state = _state(_lease(100, username="mallory"), _open_booking(200))
+        pod = _view("p1", reservation_id=100)
+        assert state.plan_ondemand_merges([pod], NOW) == []
 
     def test_booking_pod_not_merged(self):
         # A pod already on a booking (not a lease) is left untouched.
@@ -267,6 +276,21 @@ class TestMergeOrchestrator:
         # A merge does not wait for the lease guarantee to lapse, so the pod was
         # never overstaying and must not be told it was.
         assert RELINK_EVENTS == [("ReservationRelinked", 200, "merge")]
+
+    def test_merge_cancels_no_lease_another_user_holds(self, monkeypatch):
+        m = _main_module(monkeypatch)
+        patched = _install_merge_stubs(monkeypatch, m)
+        state = _state(_lease(100, username="mallory"), _open_booking(200))
+        state.record_placement(100, "p1", 1)
+        pod = _view("p1", reservation_id=100)
+        client = _FakeClient(ok=True)
+
+        run_locked(
+            state, m._merge_ondemand_into_bookings(state, client, _config(), [pod], NOW)
+        )
+
+        assert patched == [] and client.cancels == []
+        assert any(r.id == 100 for r in state.reservations)
 
     def test_failed_cancel_parks_for_retry(self, monkeypatch):
         m = _main_module(monkeypatch)

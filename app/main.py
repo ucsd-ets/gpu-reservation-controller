@@ -70,6 +70,7 @@ from .controller import (
     gpu_capacity_by_class,
     gpu_pod_record,
     node_counts_by_class,
+    owned_by,
     placement_nodes,
     placement_stall_reason,
     reconcile_capacity,
@@ -3139,10 +3140,12 @@ async def _teardown_ondemand_lease(
     annotation resolves to the lease id, and its ``kind`` is looked up there.
 
     Best-effort: only ``kind == "on_demand"`` rows are ever touched (a user
-    booking's pod ending never cancels anything), the cancel is idempotent
-    (already-cancelled / gone ids are a harmless no-op), and a failure just logs
-    — the next app poll reconciles.  Occupancy is released separately by the
-    caller, independent of this cancel succeeding.
+    booking's pod ending never cancels anything), and only one the pod's own
+    namespace holds (``owned_by``: the id is read off an annotation, and a
+    lease another user holds is left alone, ``lease.teardown_skipped``).  The
+    cancel is idempotent (already-cancelled / gone ids are a harmless no-op),
+    and a failure just logs — the next app poll reconciles.  Occupancy is
+    released separately by the caller, independent of this cancel succeeding.
 
     Returns ``True`` when a lease was cancelled, which returns its capacity to
     the app's calendar: the caller then starts an admission batch, so a
@@ -3158,6 +3161,14 @@ async def _teardown_ondemand_lease(
     async with state.reservation_lock:
         res = next((r for r in state.reservations if r.id == booking_id), None)
         if res is None or res.status != "active" or res.kind != "on_demand":
+            return False
+        if not owned_by(res, pod.metadata.namespace):
+            # The id came off the pod's annotation; a lease another user holds
+            # is never this pod's to give back.
+            log.warning("%s", kv(
+                event="lease.teardown_skipped", ns=pod.metadata.namespace,
+                pod=pod.metadata.name, rid=booking_id,
+            ))
             return False
         log.info("%s", kv(
             event="lease.teardown", rid=booking_id, class_=res.gpu_class.name,

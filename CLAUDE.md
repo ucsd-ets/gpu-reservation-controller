@@ -603,9 +603,10 @@ currently-open booking the same user holds that has spare budget
 (`find_open_booking_for` — budget-based, **not** equal-`gpu_count`, so a pod using
 **fewer** GPUs than the booking reserved still merges, which chaining never
 could).  It is the proactive sibling of `plan_pod_adoptions`, sharing the same
-occupancy-budget tally, but drops the `_past_guarantee` gate.  A pod whose
-current reservation is already a booking, or that has no open booking, is left
-untouched (a pod still in its **pre-booking** window stays on its lease —
+occupancy-budget tally, but drops the `_past_guarantee` gate.  Since merging
+cancels the lease, the lease must be one the pod's own namespace holds
+(`controller.owned_by`).  A pod whose current reservation is already a booking,
+or that has no open booking, is left untouched (a pod still in its **pre-booking** window stays on its lease —
 correctly — until the booking opens).
 
 `_merge_ondemand_into_bookings` in `main.py` executes it, modelled on
@@ -1030,9 +1031,11 @@ in memory**: the pod's `galends/booking-reference` annotation resolves to the
 reservation id, and the reservation's own `kind` field — the app returns leases
 as `kind="on_demand"` and the pull keeps them in `state.reservations` — is read
 live to decide.  Only `kind == "on_demand"` rows are touched (a booking's pod
-ending never cancels anything); the cancel is idempotent and best-effort (a
-failure just logs — the next poll reconciles), and occupancy is released
-independently.
+ending never cancels anything), and only one the pod's own namespace holds
+(`controller.owned_by`): the id is read off an annotation, so a lease another
+user holds is left alone and logged (`lease.teardown_skipped`).  The cancel is
+idempotent and best-effort (a failure just logs — the next poll reconciles), and
+occupancy is released independently.
 
 **RBAC / config**: no new Kubernetes permissions (admission reuses the
 existing pod-patch path); `ONDEMAND_HORIZON_MINUTES` and
