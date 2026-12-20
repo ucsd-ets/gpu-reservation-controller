@@ -2275,7 +2275,8 @@ beyond what the reservation holds wait unadmitted.  A comparison with Kueue's
 handling of all of this (Workloads, AdmissionChecks, `waitForPodsReady`,
 eviction) found these and the fixes above.  **RBAC**: `get`, `list`, `watch`, `patch` on
 `batch/jobs` (the chart's ClusterRole ships it).  User-facing documentation is
-`docs/POD-ANNOTATIONS.md` §9.
+`docs/POD-ANNOTATIONS.md` §9; `docs/SLURM-INTEGRATION.md` is the guide for a
+broker that creates Jobs on users' behalf (the Slurm integration).
 
 ### Inbound push API
 

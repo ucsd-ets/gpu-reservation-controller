@@ -1097,7 +1097,9 @@ its `backoffLimit`) and requeued; the same applies, after it started, to running
 short of a pod for that long.  Preempting it, or losing the reservation it runs
 under, suspends the whole Job the same way.  To pause a Job, set
 `galends/admission-hold: "true"` on it (and remove it to resume) rather than
-flipping `suspend` yourself.  Full reference: `docs/POD-ANNOTATIONS.md` §9.
+flipping `suspend` yourself.  Full reference: `docs/POD-ANNOTATIONS.md` §9.  A
+program that creates Jobs on users' behalf, such as the Slurm broker, should also
+read `docs/SLURM-INTEGRATION.md`.
 
 ---
 
@@ -1136,6 +1138,8 @@ gpu-reservation-controller/
 │   ├── SCHEDULING.md         Reservation-app scheduling behaviour reference (shared copy)
 │   ├── POD-ANNOTATIONS.md    Pod-annotation reference for in-pod consumers
 │   │                         (Jupyter/VS Code widgets) reading them via downwardAPI
+│   ├── SLURM-INTEGRATION.md  Guide for a broker that creates Jobs on users'
+│   │                         behalf (the Slurm integration)
 │   └── lifecycle.mmd/.png    Pod lifecycle state diagram (Mermaid + rendered)
 ├── requirements.txt
 ├── requirements-dev.txt

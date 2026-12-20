@@ -1235,7 +1235,9 @@ Two consequences worth designing around:
 Everything above is about one pod.  A Job whose pods must run together — DDP,
 MPI, any gang — is better admitted **as a whole**: started only once every pod
 it runs at once is covered, and stopped together.  Clusters running with
-`JOB_ADMISSION_ENABLED` offer that to any Job that asks.
+`JOB_ADMISSION_ENABLED` offer that to any Job that asks.  A program that creates
+Jobs on users' behalf, such as the Slurm broker, should also read
+`SLURM-INTEGRATION.md`.
 
 ### 9.1 Asking
 
