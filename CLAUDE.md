@@ -52,8 +52,8 @@ app/
 ├── reservation_client.py httpx async client — fetches reservations + GPU classes; creates/cancels JIT on-demand reservations
 ├── log_fields.py         kv() — renders log message bodies as key=value fields (see docs/LOG-FIELDS.md)
 ├── trace.py              Per-unit-of-work trace ids + X-Client-Trace propagation (see **Trace ids**)
-├── k8s_client.py         Kubernetes wrapper — PodWatcher, apply_toleration, annotate_runtime_guarantee, emit_preempted_event, snapshot_tolerated_pods / snapshot_node_gpu_inventory (per-node, cordoned/deleting/NotReady nodes excluded, honouring the galends/force-node-capacity node annotation; optionally node labels too) / snapshot_node_gpu_capacity (per-class collapse of it), get_pod_node_placement (a pod's nodeSelector + required node affinity, as a matchable NodePlacement)
-└── controller.py         ControllerState, QueueEntry, matching, window arithmetic, preemption planning, preemption-risk forecast
+├── k8s_client.py         Kubernetes wrapper — PodWatcher / JobWatcher, Job readers and the one-patch Job admission (patch_job_admission), apply_toleration, annotate_runtime_guarantee, emit_preempted_event, snapshot_tolerated_pods / snapshot_node_gpu_inventory (per-node, cordoned/deleting/NotReady nodes excluded, honouring the galends/force-node-capacity node annotation; optionally node labels too) / snapshot_node_gpu_capacity (per-class collapse of it), get_pod_node_placement (a pod's nodeSelector + required node affinity, as a matchable NodePlacement)
+└── controller.py         ControllerState, QueueEntry, ManagedJob, matching, window arithmetic, Job admission planning and budget claims, preemption planning, preemption-risk forecast
 ```
 
 ### Background tasks (started in `lifespan`, cancelled on shutdown)
@@ -67,6 +67,8 @@ app/
 | `capacity_audit_loop` | every `CAPACITY_CHECK_INTERVAL` s (default 3600) | Compares app-side per-class GPU capacity (`effective_gpus_today`) against physical cluster capacity; logs any difference as a WARNING and gates on-demand admission for over-committed classes (see **App-side vs physical capacity reconciliation** and **Guard 4: admitting what fits on an over-counted class**) |
 | `ondemand_gate_warning_loop` | every 60 s (only when `ONDEMAND_LEASE_ENABLED`) | Restates at WARNING (`ondemand.gated`) every GPU class whose JIT admission is paused by a class-wide gate — guard 1b, 3 or 4 (guard 4 only while it holds a pod, under `ONDEMAND_OVERCOMMIT_FIT`) — with a plain-English cause and remedy for an operator (see **Operator warning for paused on-demand admission**) |
 | `lease_guard_loop` | every 20 s (only when `SINGLETON_LEASE_ENABLED`) | Renews the singleton `coordination.k8s.io` Lease; terminates the process if another live instance takes it (see **Singleton lease guard**) |
+| `job_watch_loop` | continuous (only when `JOB_ADMISSION_ENABLED`) | Streams the Jobs labelled `galends/admission-mode` into `ControllerState.jobs`; gives back a Job's on-demand lease when it finishes or is deleted; admits the pods held for a Job once it is admitted (see **Kubernetes Jobs admitted as a whole**) |
+| `job_admission_loop` | every `JOB_ADMISSION_INTERVAL` s (default 30), and on wake-up (only when `JOB_ADMISSION_ENABLED`) | Admits pending Jobs under a booking (or joins an on-demand Job to the admission batch), suspends a Job started without admission, and suspends and requeues one whose pods did not all bind within `JOB_START_TIMEOUT_SECONDS` |
 
 Every task is **supervised**: `_on_task_done` records an unhandled exception in
 `_task_health` and logs it CRITICAL (`task.crashed`), and `GET /health` — which
@@ -2064,6 +2066,166 @@ read over-committed, which gates JIT admission for it (guard 4) and logs the
 hourly mismatch WARNING — usually the point of forcing capacity down.  Forcing it
 *up* to silence that audit conceals a real shortage instead of fixing it.
 
+### Kubernetes Jobs admitted as a whole
+
+`JOB_ADMISSION_ENABLED` (default off).  Everything above admits a **pod**: one
+toleration, one budget check, and for on-demand work one lease per pod.  That is
+right for independent pods and wrong for a Job whose pods run together (DDP,
+MPI): the app ranks per-pod lease asks independently, so it can grant 3 of 4 and
+leave a partial gang holding GPUs and charging SU, and 64 one-GPU leases also
+slip past `max_gpus_per_reservation`.  A Job can instead opt in to being
+admitted **as a whole**.
+
+**Opt-in and inputs.**  The Job carries the **label** `galends/admission-mode`
+(`on-demand` | `reservation` | `reservation-id`) and is created with
+`spec.suspend: true`.  A label rather than an annotation so `JobWatcher` asks the
+API server for these Jobs alone.  The ask is **derived from the spec**, never
+declared: the class is the pod template's `gpu-class` label (what the pods match
+on anyway), GPUs per pod are its containers' `nvidia.com/gpu` **requests, else
+limits** (`k8s_client.get_template_gpu_count`; Kubernetes copies limits into
+requests on a Pod but deliberately not on a pod template, so reading requests
+alone would make most Jobs ask for nothing), and the pods it runs at once are
+`min(parallelism, completions − succeeded)` (`get_job_pod_target`).  The Job's
+own annotations carry what the spec cannot: `galends/minimum-runtime-seconds`
+(its wall-clock duration; required for `on-demand` and `reservation`),
+`galends/usage-group` (or the template's `REQUIRED_GROUP_LABEL` label, with
+`DEFAULT_USAGE_GROUP` standing in, exactly as for a pod), and for
+`reservation-id` the booking, `galends/reservation-id` (`42` or `res-42`).
+`main._job_view` digests a Job into `controller.ManagedJob` and lists what stops
+it being admitted as written (`problems`, told as `JobNotAdmissible`).  A Job
+whose `spec.managedBy` names another controller, or that carries Kueue's
+`kueue.x-k8s.io/queue-name`, is left alone (`job.ignored`): two controllers
+flipping `suspend` would fight.
+
+**State.**  `ControllerState.jobs` (uid → `ManagedJob`), kept by the Job watch
+(`job_watch_loop`), seeded by one LIST at startup **before** the pod watch
+replays every pod (`_seed_jobs`), and refreshed from the Job each of the
+controller's own patches returns.  `upsert_job` ignores a report of an older
+`metadata.generation`, so a watch event in flight from before the admission patch
+cannot undo it.  The Job's **own annotations are its record**, written in the
+same patch that changes `spec.suspend`: `galends/booking-reference` (what it runs
+under), `galends/admitted-at`, `galends/admission-attempt`, and once every pod is
+bound, `galends/started-at`.  So a restart reads every Job's standing back.  The
+pod template is never modified, so nothing depends on mutable scheduling
+directives (frozen once a Job first starts, before Kubernetes 1.36).
+
+**Admission** (`job_admission_loop` → `_run_job_admission`, every
+`JOB_ADMISSION_INTERVAL` s, woken by any Job event, a reservation change or a
+pod's GPUs coming free, and at the start of the booking a waiting Job has
+chosen):
+
+- `reservation` — `ControllerState.plan_job_reservation`: one of the owner's
+  bookings (class, group, not a no-show) that **accommodates** the whole Job —
+  `gpu_count ≥ total` and a runway (chained guarantee end − max(now, start)) of at
+  least its duration.  Among those open now with room, the longest guarantee;
+  otherwise the soonest to open, or to have room, is waited for
+  (`WaitingForReservation` / `ReservationFull`); otherwise it is blocked
+  (`NoReservation`, `ReservationTooSmall`, `ReservationTooShort`).  One
+  reservation holds the whole Job: two 4-GPU bookings do not make an 8.
+- `reservation-id` — the named booking must be the Job's owner's (a service key
+  sees every user's reservations, so ownership is checked, and nothing about
+  another user's booking is told), of its class and group, live, and big enough;
+  the Job starts once it is open with room, whatever its runway — the owner chose
+  it (`ReservationUnavailable` for the rest).
+- `on-demand` — the Job joins the on-demand admission batch as **one candidate**
+  (`OnDemandCandidate.job_uid`, keyed by the Job's uid), so the app ranks it
+  alongside pending pods and grants all its GPUs in one lease or none.  Its
+  preflight (`_preflight_job_candidate`) prefers an open booking of the owner's
+  that takes the whole Job (already paid for), then applies guards 1b, 3 and 4 to
+  the whole ask; there is no guard 1a, since the scheduler has no verdict on pods
+  that do not exist yet.  The lease is sized `minimum-runtime + buffer` and keyed
+  `<job uid>` then `<job uid>.<attempt>`: the attempt is the Job's own persisted
+  count, because the app replays a key's original reservation even once it is
+  cancelled.  Every on-demand Event for it goes on the Job (`involved_kind`).
+
+Every mode then asks **guard 5 for the whole Job** (`_job_gang_fit`): each pod's
+GPUs land on one node, so a node with `f` free holds `⌊f/g⌋` of its pods, and it
+fits when those slots over the nodes its template's placement allows, net of
+claims (`gang_slots_lost_to_claims`, conservative), cover every pod.  A Job no
+idle capacity could hold is told `JobDoesNotFit`; one merely waiting,
+`WaitingForNode`; one whose placement allows no node of its class,
+`NoMatchingNode`.  For a booking this is the **only** physical check — the
+booking holds the capacity and boundary preemption clears overstayers off it —
+and a Job held by it still vouches for its booking (below).
+
+**Unsuspending** (`_admit_job`) is one patch (`k8s_client.patch_job_admission`):
+`spec.suspend: false` with the record.  It is only the start: each pod the Job
+creates is admitted the ordinary way, by the toleration patch, **pinned** to the
+Job's reservation (`QueueEntry.job_uid`).  A Job's pod is never routed on its own
+— never an on-demand candidate, never matched to another booking, never
+re-pointed by the queue tick or re-matched by `reconcile_queue` — and one seen
+before its Job is admitted is **held** (`ControllerState.held_job_pods`) and
+admitted when it is.  A pod of an owner Job the watch has not reported costs one
+Job read (`_owner_job`), and a "not managed" verdict is remembered.
+
+**The Job-level budget claim** (`ControllerState.job_claim`): from unsuspend to
+finish, an admitted Job holds its whole ask on its reservation, net of what its
+pods occupy.  `available()` subtracts the claims of every Job but the one asking
+(`job_uid=`), so the Job's own pods spend it and nothing else can.  Without it a
+second Job (or its owner's notebook) would pass the same "8 GPUs free" check
+before the first Job had any pods, both would start, and two gangs would split
+one booking 4+4 and deadlock.  It shrinks as completions are met.
+`boundary_demand` reads the budget **without** claims
+(`net_of_job_claims=False`): a Job's pods not yet running still need their GPUs
+freed.
+
+**Lifecycle.**
+
+- **Start timeout** (`_check_job_start`, `JOB_START_TIMEOUT_SECONDS`, default
+  600, `0` off): pods that run together do nothing until the last is placed,
+  while every placed one holds its GPUs.  If not every pod is bound to a node in
+  time, the Job is **suspended again** (`_release_job`): the Job controller
+  deletes its pods, stripping its tracking finalizer first, so unlike a pod this
+  controller deletes they **do not count against `backoffLimit`**.  The record is
+  cleared, the attempt counted on, an on-demand lease cancelled
+  (`controller-revoked`), and the Job requeued with `_error_retry_at`'s growing
+  backoff.  `galends/started-at` marks a Job that got past this, so a restart, or
+  its pods later finishing or being replaced, never trips it.
+- A labelled Job **running without admission** (created unsuspended, or
+  unsuspended by its owner) is suspended again (`_enforce_job_suspension`,
+  `JobSuspended`): the label hands the decision to the controller.  An admitted
+  Job its owner suspends has its record cleared and its lease given back, with no
+  Event (their own doing).
+- **Finished or deleted** (`_handle_job_event`) gives back its on-demand lease
+  (`pod-terminated`).  A Job's lease covers all its pods, so per-pod lease teardown
+  skips its pods: one finishing, or being replaced after a failure, never cancels
+  it.  A label-filtered watch reports a Job that merely lost the label as DELETED
+  too, so the lease is cancelled only once a read shows the Job really gone
+  (`k8s_client.job_is_gone`).
+- **No-show**: an admitted Job's booking, and the booking a pending
+  `reservation` Job has chosen, count as present
+  (`job_vouched_reservation_ids`, fed to `refresh_claimed_reservations`) — a Job
+  sitting ready, perhaps held by the controller's own fit check, must not have its
+  booking cancelled from under it.
+- **Guard 3** excuses a Job pod stuck Pending while another pod of the same Job
+  is bound (`interlock.holder_excluded reason=partial_gang`): a partial start is
+  the start timeout's to resolve, not a reason to pause the class.
+- **Preemption** (`_preempt_job`): a victim — boundary or headroom — that is a
+  Job's pod takes the whole Job with it.  Its pods are past their guarantee
+  together, and killing one of eight DDP pods would free an eighth of the GPUs
+  while the rest hang on the missing peer and the Job spends a `backoffLimit`
+  retry.  Every pod of the Job joins the sweep's `doomed` set (`_gang_of`), so its
+  GPUs count as freed and none is chosen again, and the Job is suspended.
+- **Evictions** (a mid-window cancellation or owner change) suspend the Job once
+  rather than deleting its pods (`_execute_evictions` with `client`/`config`).
+  First, `_adopt_jobs` (planner `plan_job_adoptions`) moves the **whole** Job —
+  its record, then each pod — onto another open booking of its owner's that takes
+  it whole: this is what carries a Job forward through Extend, which supersedes
+  its booking.  The same re-link runs on the overstay path, after `_adopt_pods`.
+  Pod-by-pod adoption and lease→booking merge skip a Job's pods, which would
+  otherwise split a gang across reservations or strand it on a cancelled lease.
+
+**Known gaps**: no atomicity across Jobs (a launcher Job and a worker Job, or a
+JobSet); the fit check sees GPUs on nodes, not CPU/memory there, volumes or pod
+(anti-)affinity; boundary preemption frees GPUs by count, not on the nodes a
+gang needs, so a booking-backed Job can wait on fragmentation after its window
+opens; a large on-demand Job can starve behind one-GPU leases taking each GPU as
+it frees (nothing reserves freed capacity for the head of the queue); a
+`parallelism` raised after admission grows the claim, and pods beyond what the
+reservation holds wait unadmitted.  **RBAC**: `get`, `list`, `watch`, `patch` on
+`batch/jobs` (the chart's ClusterRole ships it).  User-facing documentation is
+`docs/POD-ANNOTATIONS.md` §9.
+
 ### Inbound push API
 
 `POST /api/reservations/push` lets the reservation app push **one or more
@@ -2357,6 +2519,9 @@ the claimed set and the grace re-arm path above applies.
 | `TERMINATION_WARNING_LEAD_MINUTES` | `30` | How far ahead (minutes) the termination-warning look-ahead scans, decoupled from `PREEMPTION_LEAD_MINUTES` so a pod killed proactively at `boundary − lead` (a phase-A victim) is warned before its boundary enters the kill window; larger = more advance notice but more speculative warnings |
 | `OVERSTAY_REPORT_ENABLED` | `false` | When on, report each ended overstay's duration to the app for offline analysis (`POST /api/reservations/{id}/overstay`) — see **Overstay reporting**. Best-effort and analysis-only; ships dark (default off) |
 | `SINGLETON_LEASE_ENABLED` | `true` | Hold a `coordination.k8s.io` Lease so a second controller instance refuses to run (see **Singleton lease guard**); `false` disables |
+| `JOB_ADMISSION_ENABLED` | `false` | Admit Kubernetes Jobs labelled `galends/admission-mode` as a whole: unsuspend one once every pod it runs at once is covered by one reservation — a single on-demand lease in its name, one of its owner's bookings that holds the whole Job, or the booking it names — then admit its pods under it (see **Kubernetes Jobs admitted as a whole**). Ships dark; needs the chart's `batch/jobs` rule |
+| `JOB_ADMISSION_INTERVAL` | `30` | Seconds between Job admission passes; a pass also runs on any Job event, a reservation change, a pod's GPUs coming free, and when a waiting Job's booking opens |
+| `JOB_START_TIMEOUT_SECONDS` | `600` | How long an admitted Job's pods may take to all be bound to nodes before the Job is suspended again (its pods stopped together, at no cost to its `backoffLimit`) and requeued with a growing backoff. `0` = never |
 | `K8S_TLS_STRICT_VERIFY` | `true` | OpenSSL strict X.509 verification on the Kubernetes API connection. `false` clears `VERIFY_X509_STRICT`, which Python 3.13 enables by default, for clusters whose certificates lack an Authority Key Identifier (see **Strict TLS verification against the API server**). Not `verify_ssl: false` — chain, validity and hostname are still checked |
 | `POD_NAME` | *(hostname)* | This pod's name (downward API) — the Lease holder identity; falls back to `HOSTNAME`, then the system hostname |
 | `POD_NAMESPACE` | *(SA namespace)* | Namespace the Lease lives in (downward API); falls back to the service-account namespace file, then `default` |

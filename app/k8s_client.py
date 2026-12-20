@@ -22,6 +22,11 @@ snapshot_node_gpu_inventory(taint_key)       — one LIST → allocatable GPUs p
 snapshot_node_gpu_capacity(taint_key)        — per-class collapse of the inventory (preemption planning)
 apply_toleration(...)                        — PATCH a pod to add toleration + booking annotation
 PodWatcher                                   — async-generator based pod event stream
+JobWatcher                                   — the same stream over Jobs labelled galends/admission-mode
+get_template_gpu_count / get_job_pod_target  — a Job's ask: GPUs per pod (requests, else limits), pods at once
+get_owner_job_ref(pod)                       — the Job that controls a pod
+read_job / list_admission_jobs / job_is_gone — Job reads
+patch_job_admission / annotate_job           — unsuspend (or suspend) a Job with its record, in one patch
 acquire_singleton_lease / renew_singleton_lease — coordination Lease duplicate-instance guard
 """
 
@@ -49,6 +54,7 @@ log = logging.getLogger(__name__)
 # Initialised once by init_k8s(); used by all functions in this module.
 _core_v1: Optional[k8s_client.CoreV1Api] = None
 _coordination_v1: Optional[k8s_client.CoordinationV1Api] = None
+_batch_v1: Optional[k8s_client.BatchV1Api] = None
 
 
 # ---------------------------------------------------------------------------
@@ -65,7 +71,7 @@ def init_k8s(
     OpenSSL strict X.509 checks on the API server connection — see
     ``_relax_strict_tls_verify`` for what that does and does not give up.
     """
-    global _core_v1, _coordination_v1
+    global _core_v1, _coordination_v1, _batch_v1
     if kubeconfig_path:
         k8s_config.load_kube_config(config_file=kubeconfig_path)
         log.info("%s", kv(event="k8s.auth", mode="kubeconfig", path=kubeconfig_path))
@@ -74,8 +80,11 @@ def init_k8s(
         log.info("%s", kv(event="k8s.auth", mode="in_cluster"))
     _core_v1 = k8s_client.CoreV1Api()
     _coordination_v1 = k8s_client.CoordinationV1Api()
+    _batch_v1 = k8s_client.BatchV1Api()
     if not strict_tls_verify:
-        _relax_strict_tls_verify(_core_v1.api_client, _coordination_v1.api_client)
+        _relax_strict_tls_verify(
+            _core_v1.api_client, _coordination_v1.api_client, _batch_v1.api_client
+        )
         log.warning("%s", kv(
             event="k8s.tls_relaxed",
             name="K8S_TLS_STRICT_VERIFY",
@@ -959,6 +968,215 @@ def get_pod_node_placement(pod) -> Optional[NodePlacement]:
 
 
 # ---------------------------------------------------------------------------
+# Kubernetes Jobs admitted as a whole
+# ---------------------------------------------------------------------------
+
+# The opt-in.  A *label* on the Job, not an annotation, so the Job watch can
+# ask the API server for these Jobs alone rather than stream every Job in the
+# cluster to find them.  Its value says how the Job wants its GPUs covered:
+# a single on-demand lease in the Job's name, one of its owner's bookings that
+# holds the whole Job, or the one booking the Job names.
+JOB_ADMISSION_MODE_LABEL = "galends/admission-mode"
+JOB_MODE_ON_DEMAND = "on-demand"
+JOB_MODE_RESERVATION = "reservation"
+JOB_MODE_RESERVATION_ID = "reservation-id"
+JOB_ADMISSION_MODES = (JOB_MODE_ON_DEMAND, JOB_MODE_RESERVATION, JOB_MODE_RESERVATION_ID)
+
+# Read off the Job: the booking a reservation-id Job names.  The Job's duration
+# and usage group reuse the pod keys (MIN_RUNTIME_ANNOTATION,
+# USAGE_GROUP_ANNOTATION) with the same meaning, read off the Job itself.
+JOB_RESERVATION_ID_ANNOTATION = "galends/reservation-id"
+
+# Written on the Job by the controller -- its only record, and so its
+# restart-safe state.  The booking reference is the same key a pod carries:
+# which reservation the Job runs under.  The attempt counts the times the Job
+# has been suspended again after an admission, and keys each on-demand lease
+# asked for it, since replaying a lease key returns the original (possibly
+# cancelled) reservation.  started-at is stamped once every pod the Job runs
+# at once has been bound to a node.
+BOOKING_REFERENCE_ANNOTATION = "galends/booking-reference"
+JOB_ADMISSION_ATTEMPT_ANNOTATION = "galends/admission-attempt"
+JOB_STARTED_AT_ANNOTATION = "galends/started-at"
+
+# The built-in Job controller's own spec.managedBy value.  Any other means a
+# different controller runs the Job's pods, and this one keeps its hands off.
+_BUILTIN_JOB_CONTROLLER = "kubernetes.io/job-controller"
+# Kueue's queue label: a Job Kueue admits is suspended and unsuspended by
+# Kueue, and two controllers flipping ``suspend`` would fight.
+KUEUE_QUEUE_LABEL = "kueue.x-k8s.io/queue-name"
+
+# Conditions that settle a Job's outcome.  FailureTarget and SuccessCriteriaMet
+# are the interim ones the Job controller sets before Failed / Complete, while
+# it finishes off the remaining pods -- the outcome is decided by then, so the
+# Job no longer needs its reservation.
+_JOB_FINISHED_CONDITIONS = frozenset(
+    {"Complete", "Failed", "FailureTarget", "SuccessCriteriaMet"}
+)
+
+
+def get_owner_job_ref(pod) -> Optional[tuple[str, str]]:
+    """``(uid, name)`` of the Job that controls *pod*, or ``None``.
+
+    Read off the pod's controller ``ownerReference`` -- the one the Job
+    controller sets on every pod it creates -- so it needs no Job read.  Only
+    a ``batch`` Job counts: a pod controlled by anything else (a ReplicaSet,
+    a StatefulSet) returns ``None``.
+    """
+    for ref in getattr(pod.metadata, "owner_references", None) or []:
+        if (
+            getattr(ref, "kind", None) == "Job"
+            and str(getattr(ref, "api_version", "") or "").startswith("batch/")
+            and getattr(ref, "controller", False)
+            and getattr(ref, "uid", None)
+        ):
+            return ref.uid, getattr(ref, "name", "") or ""
+    return None
+
+
+def get_owner_job_uid(pod) -> Optional[str]:
+    """The uid of the Job that controls *pod*, or ``None`` (see
+    :func:`get_owner_job_ref`)."""
+    ref = get_owner_job_ref(pod)
+    return ref[0] if ref is not None else None
+
+
+def _gpu_quantity(resources: Optional[dict]) -> Optional[int]:
+    """An ``nvidia.com/gpu`` quantity off a requests or limits map, or ``None``."""
+    if not resources or "nvidia.com/gpu" not in resources:
+        return None
+    try:
+        return int(resources["nvidia.com/gpu"])
+    except (ValueError, TypeError):
+        return None
+
+
+def get_template_gpu_count(template) -> int:
+    """GPUs one pod of a pod *template* asks for, summed over its containers.
+
+    Requests where a container states them, **limits** where it states only
+    those.  On a Pod the API server copies limits into unset requests, which is
+    why ``get_pod_gpu_count`` can read requests alone -- but it deliberately
+    does not do so on a pod template, and ``limits: {nvidia.com/gpu: 2}`` is
+    the usual way a GPU is asked for.  Reading requests alone would make most
+    Jobs ask for no GPUs at all.
+    """
+    total = 0
+    spec = getattr(template, "spec", None)
+    for container in getattr(spec, "containers", None) or []:
+        resources = getattr(container, "resources", None)
+        requested = _gpu_quantity(getattr(resources, "requests", None))
+        if requested is None:
+            requested = _gpu_quantity(getattr(resources, "limits", None))
+        total += requested or 0
+    return total
+
+
+def get_job_pod_target(job) -> int:
+    """How many of *job*'s pods run at once while it is not finishing.
+
+    ``parallelism`` (default 1), capped by the completions still owed when the
+    Job counts them: a Job of 4 completions at parallelism 8 never runs more
+    than 4, and one with 3 of 4 done runs 1.  A work-queue Job (completions
+    unset) runs ``parallelism`` until it finishes.
+    """
+    spec = getattr(job, "spec", None)
+    parallelism = getattr(spec, "parallelism", None)
+    parallelism = 1 if parallelism is None else max(0, int(parallelism))
+    completions = getattr(spec, "completions", None)
+    if completions is None:
+        return parallelism
+    succeeded = getattr(getattr(job, "status", None), "succeeded", None) or 0
+    return max(0, min(parallelism, int(completions) - int(succeeded)))
+
+
+def job_is_finished(job) -> bool:
+    """Whether *job*'s outcome is settled (see ``_JOB_FINISHED_CONDITIONS``)."""
+    for condition in getattr(getattr(job, "status", None), "conditions", None) or []:
+        if (
+            getattr(condition, "type", None) in _JOB_FINISHED_CONDITIONS
+            and getattr(condition, "status", None) == "True"
+        ):
+            return True
+    return False
+
+
+def job_is_suspended(job) -> bool:
+    """Whether *job*'s ``spec.suspend`` is set."""
+    return bool(getattr(getattr(job, "spec", None), "suspend", False))
+
+
+def get_job_annotation(job, key: str) -> Optional[str]:
+    """An annotation off the Job's own metadata (not its pod template)."""
+    annotations: dict = getattr(job.metadata, "annotations", None) or {}
+    value = annotations.get(key)
+    return value if value not in (None, "") else None
+
+
+def get_job_reservation_id(job) -> tuple[Optional[int], Optional[str]]:
+    """``(id, None)`` for a usable ``galends/reservation-id``, ``(None, raw)``
+    for one that is present but unusable, ``(None, None)`` when absent.
+
+    Accepts the bare id the reservation app shows (``42``) and the
+    ``res-42`` form a pod's booking reference uses, whichever the user copied.
+    """
+    raw = get_job_annotation(job, JOB_RESERVATION_ID_ANNOTATION)
+    if raw is None:
+        return None, None
+    text = raw.strip()
+    if text.startswith(_BOOKING_REFERENCE_PREFIX):
+        text = text[len(_BOOKING_REFERENCE_PREFIX):]
+    try:
+        value = int(text)
+    except ValueError:
+        return None, raw
+    if value <= 0:
+        return None, raw
+    return value, None
+
+
+def get_job_min_runtime_seconds(job) -> tuple[Optional[int], Optional[str]]:
+    """The Job's ``galends/minimum-runtime-seconds``: ``(seconds, None)``,
+    ``(None, reason)`` for an unusable value, ``(None, None)`` when absent.
+
+    The same parse as the pod annotation (:func:`_parse_min_runtime`), so a
+    value means the same on a Job as on a pod.
+    """
+    annotations: dict = getattr(job.metadata, "annotations", None) or {}
+    return _parse_min_runtime(annotations.get(MIN_RUNTIME_ANNOTATION))
+
+
+def get_job_admission_attempt(job) -> int:
+    """The Job's ``galends/admission-attempt``; ``0`` when absent or junk."""
+    raw = get_job_annotation(job, JOB_ADMISSION_ATTEMPT_ANNOTATION)
+    try:
+        return max(0, int(raw)) if raw is not None else 0
+    except ValueError:
+        return 0
+
+
+def get_job_galends_annotations(job) -> dict[str, str]:
+    """The Job's ``galends/`` annotations, bounded for the wire exactly as a
+    pod's are (:func:`get_pod_galends_annotations`)."""
+    return get_pod_galends_annotations(job)
+
+
+def job_managed_elsewhere(job) -> Optional[str]:
+    """Why another controller runs *job*, or ``None`` when this one may.
+
+    ``managed_by`` when ``spec.managedBy`` names a controller other than the
+    built-in Job controller (it, not the Job controller, then creates the
+    pods), ``kueue`` when Kueue queues the Job.  Either way two controllers
+    would be flipping ``suspend``.
+    """
+    managed_by = getattr(getattr(job, "spec", None), "managed_by", None)
+    if managed_by and managed_by != _BUILTIN_JOB_CONTROLLER:
+        return "managed_by"
+    if (getattr(job.metadata, "labels", None) or {}).get(KUEUE_QUEUE_LABEL):
+        return "kueue"
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Async wrappers around blocking kubernetes calls
 # ---------------------------------------------------------------------------
 
@@ -981,6 +1199,77 @@ async def read_pod(name: str, namespace: str) -> "k8s_client.V1Pod":
     """Fetch the current pod object (re-read before patching to get fresh state)."""
     log.debug("%s", kv(event="k8s.read_pod", ns=namespace, pod=name))
     return await _run(_core_v1.read_namespaced_pod, name, namespace)
+
+
+async def read_job(name: str, namespace: str) -> "k8s_client.V1Job":
+    """Fetch the current Job object."""
+    log.debug("%s", kv(event="k8s.read_job", ns=namespace, job=name))
+    return await _run(_batch_v1.read_namespaced_job, name, namespace)
+
+
+async def job_is_gone(name: str, namespace: str, uid: str) -> bool:
+    """Whether the Job *uid* no longer exists: a read 404s, or finds another
+    Job by that name.  Any other read failure is not evidence: ``False``."""
+    try:
+        obj = await read_job(name, namespace)
+    except ApiException as exc:
+        return exc.status == 404
+    except Exception:  # noqa: BLE001
+        return False
+    return getattr(obj.metadata, "uid", None) != uid
+
+
+async def list_admission_jobs() -> list:
+    """Every Job carrying the admission-mode label, across all namespaces."""
+    log.debug("%s", kv(
+        event="k8s.list_jobs", selector=JOB_ADMISSION_MODE_LABEL, purpose="job_seed",
+    ))
+    jobs = await _run(
+        _batch_v1.list_job_for_all_namespaces, label_selector=JOB_ADMISSION_MODE_LABEL
+    )
+    log.debug("%s", kv(
+        event="k8s.list_jobs_done", purpose="job_seed", count=len(jobs.items),
+    ))
+    return list(jobs.items)
+
+
+async def patch_job_admission(
+    name: str,
+    namespace: str,
+    *,
+    suspend: bool,
+    annotations: dict[str, Optional[str]],
+) -> "k8s_client.V1Job":
+    """Set *job*'s ``spec.suspend`` and its controller annotations in **one**
+    patch, returning the Job as the API server now has it.
+
+    One patch is what makes admission atomic: a Job is never unsuspended
+    without the booking reference that says what it runs under, and never
+    suspended again with a stale one left behind.  An annotation set to
+    ``None`` is removed.  Both fields are mutable on a Job at any time --
+    unlike its pod template, which is frozen once the Job first starts -- so
+    this works on every Kubernetes version with ``spec.suspend``.
+    """
+    body = {
+        "metadata": {"annotations": dict(annotations)},
+        "spec": {"suspend": suspend},
+    }
+    log.debug("%s", kv(
+        event="k8s.patch_job", ns=namespace, job=name, suspend=suspend,
+    ))
+    return await _run(_batch_v1.patch_namespaced_job, name, namespace, body)
+
+
+async def annotate_job(
+    name: str, namespace: str, annotations: dict[str, Optional[str]]
+) -> "k8s_client.V1Job":
+    """Set (or, with ``None``, remove) annotations on a Job's own metadata,
+    leaving its spec alone; return the Job as the API server now has it."""
+    log.debug("%s", kv(event="k8s.patch_job", ns=namespace, job=name))
+    return await _run(
+        _batch_v1.patch_namespaced_job, name, namespace,
+        {"metadata": {"annotations": dict(annotations)}},
+    )
 
 
 @dataclass(frozen=True)
@@ -1046,6 +1335,10 @@ class ToleratedPodInfo:
     # neither (see get_pod_node_placement).  Carried so guard 3 can tell a
     # holder stuck on its own placement from one stuck on the class.
     placement: Optional[NodePlacement] = None
+    # The uid of the Job controlling the pod (get_owner_job_uid), or None.
+    # Whether that Job is one the controller admits as a whole is the
+    # controller's to say; this only records the ownership.
+    job_uid: Optional[str] = None
 
 
 async def snapshot_tolerated_pods(
@@ -1115,6 +1408,7 @@ async def snapshot_tolerated_pods(
                 reservation_gpu_count=res_gpus,
                 gpu_class_name=res_class,
                 placement=get_pod_node_placement(pod),
+                job_uid=get_owner_job_uid(pod),
             )
         )
     log.debug("%s", kv(event="k8s.list_pods_done", purpose="tolerated_snapshot", count=len(out)))
@@ -1602,6 +1896,7 @@ async def _emit_pod_event(
     action: str,
     message: str,
     event_type: str = "Normal",
+    involved_kind: str = "Pod",
 ) -> None:
     """Create a Kubernetes Event linked to the pod identified by *pod_uid*.
 
@@ -1616,6 +1911,11 @@ async def _emit_pod_event(
     pod: their candidate was never admitted, so re-reading the pod purely to
     fill in an event would be a second API call for a field the caller already
     knows.
+
+    *involved_kind* ``"Job"`` links the Event to a Job instead: a Job the
+    controller admits as a whole is told what holds it on the Job itself,
+    where ``kubectl describe job`` shows it, since until it is admitted it has
+    no pods to tell.
     """
     now = datetime.now(timezone.utc)
     event = k8s_client.CoreV1Event(
@@ -1624,8 +1924,8 @@ async def _emit_pod_event(
             namespace=namespace,
         ),
         involved_object=k8s_client.V1ObjectReference(
-            api_version="v1",
-            kind="Pod",
+            api_version=_INVOLVED_API_VERSIONS[involved_kind],
+            kind=involved_kind,
             name=pod_name,
             namespace=namespace,
             uid=pod_uid,
@@ -1640,9 +1940,27 @@ async def _emit_pod_event(
         action=action,
     )
     log.debug("%s", kv(
-        event="k8s.create_event", ns=namespace, pod=pod_name, reason=reason,
+        event="k8s.create_event", ns=namespace,
+        **_subject_fields(involved_kind, pod_name), reason=reason,
     ))
     await _run(_core_v1.create_namespaced_event, namespace, event)
+
+
+# The API group/version of each kind an Event may be linked to.
+_INVOLVED_API_VERSIONS = {"Pod": "v1", "Job": "batch/v1"}
+
+
+def _subject_fields(involved_kind: str, name: str) -> dict[str, str]:
+    """``pod=<name>`` or ``job=<name>``: the log field naming an Event's subject."""
+    return {"job": name} if involved_kind == "Job" else {"pod": name}
+
+
+def _subject_word(involved_kind: str) -> tuple[str, str]:
+    """How an Event's prose names its subject, and what not running means for
+    it: a pod stays Pending, a Job stays suspended."""
+    if involved_kind == "Job":
+        return "Job", "stays suspended"
+    return "pod", "stays Pending"
 
 
 async def emit_runtime_guaranteed_event(
@@ -1732,8 +2050,12 @@ async def emit_lease_denied_event(
     structural: bool = False,
     not_before: Optional[datetime] = None,
     support: Optional[str] = None,
+    involved_kind: str = "Pod",
 ) -> None:
     """Create a ``Warning`` Event linked to a pod whose JIT lease was refused.
+
+    (Or to a Job, *involved_kind* ``"Job"``, refused the one lease that would
+    cover all its pods.)
 
     The app answers an infeasible on-demand ask with a 409 whose ``detail``
     states *why* — "Only 2 GPU(s) available for this group at 2026-08-21 14:00
@@ -1759,15 +2081,16 @@ async def emit_lease_denied_event(
     # The app's detail is usually a sentence of its own; strip its full stop
     # so the one this message adds does not double it.
     reason_text = detail.rstrip(". ")
+    subject, not_running = _subject_word(involved_kind)
     if structural:
         tail = (
-            "Waiting will not change this: the pod stays Pending until its "
-            "request changes or an administrator changes what refused it."
+            f"Waiting will not change this: the {subject} {not_running} until its "
+            f"request changes or an administrator changes what refused it."
         )
         if support:
             tail += f" If the reason looks wrong, {support}"
     else:
-        tail = "The pod stays Pending; the controller will keep retrying"
+        tail = f"The {subject} {not_running}; the controller will keep retrying"
         tail += (
             f", and the reservation service expects this to clear by "
             f"{local_display(not_before)}."
@@ -1785,9 +2108,11 @@ async def emit_lease_denied_event(
             f"On-demand GPU lease for {gpu_count} x {gpu_class} was denied by the "
             f"reservation service: {reason_text}. {tail}"
         ),
+        involved_kind=involved_kind,
     )
     log.info("%s", kv(
-        event="k8s.event_emitted", ns=namespace, pod=pod_name,
+        event="k8s.event_emitted", ns=namespace,
+        **_subject_fields(involved_kind, pod_name),
         reason="OnDemandLeaseDenied", clabel=gpu_class, gpus=gpu_count,
     ))
 
@@ -1800,8 +2125,11 @@ async def emit_admission_paused_event(
     *,
     gpu_class: str,
     guard: int,
+    involved_kind: str = "Pod",
 ) -> None:
     """Create a ``Warning`` Event on a pod whose on-demand admission is paused.
+
+    (Or on a Job waiting for an on-demand lease, *involved_kind* ``"Job"``.)
 
     The sibling of ``emit_lease_denied_event`` for the other way a JIT candidate
     sits Pending: never offered to the app at all, because a class-wide gate —
@@ -1824,9 +2152,11 @@ async def emit_admission_paused_event(
         action="HoldOnDemandAdmission",
         event_type="Warning",
         message=message,
+        involved_kind=involved_kind,
     )
     log.info("%s", kv(
-        event="k8s.event_emitted", ns=namespace, pod=pod_name,
+        event="k8s.event_emitted", ns=namespace,
+        **_subject_fields(involved_kind, pod_name),
         reason="OnDemandAdmissionPaused", clabel=gpu_class, guard=guard,
     ))
 
@@ -1851,6 +2181,17 @@ WAITING_FOR_CAPACITY_REASON = "WaitingForCapacity"
 WAITING_FOR_RESERVATION_REASON = "WaitingForReservation"
 RESERVATION_FULL_REASON = "ReservationFull"
 RESERVATION_TOO_SMALL_REASON = "ReservationTooSmall"
+# Told on a Job the controller admits as a whole (galends/admission-mode), which
+# has no pods to tell until it is admitted.  A Job also gets the pod reasons
+# above that apply to it -- waiting for its reservation, a reservation too small
+# or full, no reservation, no node it may use, the class unknown, a lease
+# denied or capacity contended -- with the same meaning.
+JOB_ADMITTED_REASON = "JobAdmitted"
+JOB_SUSPENDED_REASON = "JobSuspended"
+JOB_NOT_ADMISSIBLE_REASON = "JobNotAdmissible"
+RESERVATION_UNAVAILABLE_REASON = "ReservationUnavailable"
+RESERVATION_TOO_SHORT_REASON = "ReservationTooShort"
+JOB_DOES_NOT_FIT_REASON = "JobDoesNotFit"
 
 _PENDING_POD_EVENTS: dict[str, tuple[str, str, str]] = {
     LEASE_REJECTED_REASON: ("Warning", "RequestOnDemandLease", "gpu-lease-rejected-"),
@@ -1870,6 +2211,16 @@ _PENDING_POD_EVENTS: dict[str, tuple[str, str, str]] = {
     WAITING_FOR_RESERVATION_REASON: ("Normal", "AdmitPod", "gpu-reservation-wait-"),
     RESERVATION_FULL_REASON: ("Warning", "AdmitPod", "gpu-reservation-full-"),
     RESERVATION_TOO_SMALL_REASON: ("Warning", "AdmitPod", "gpu-reservation-too-small-"),
+    # Normal: the controller has unsuspended the Job -- its pods start now.
+    JOB_ADMITTED_REASON: ("Normal", "AdmitJob", "gpu-job-admitted-"),
+    # Warning: the controller suspended the Job again (its pods are deleted) --
+    # it was started without being admitted, did not start in time, or lost the
+    # reservation it ran under.
+    JOB_SUSPENDED_REASON: ("Warning", "SuspendJob", "gpu-job-suspended-"),
+    JOB_NOT_ADMISSIBLE_REASON: ("Warning", "AdmitJob", "gpu-job-not-admissible-"),
+    RESERVATION_UNAVAILABLE_REASON: ("Warning", "AdmitJob", "gpu-reservation-unavailable-"),
+    RESERVATION_TOO_SHORT_REASON: ("Warning", "AdmitJob", "gpu-reservation-too-short-"),
+    JOB_DOES_NOT_FIT_REASON: ("Warning", "AdmitJob", "gpu-job-does-not-fit-"),
 }
 
 # events.k8s.io/v1's limit on an Event's note; the core/v1 API this module
@@ -1886,8 +2237,13 @@ async def emit_pending_pod_event(
     reason: str,
     gpu_class: Optional[str] = None,
     gpu_count: Optional[int] = None,
+    involved_kind: str = "Pod",
 ) -> None:
     """Create an Event telling a pending pod's owner why it is not running yet.
+
+    *involved_kind* ``"Job"`` puts it on a Job the controller admits as a
+    whole, which until it is admitted has no pods to tell (the ``Job*`` and
+    ``Reservation*`` reasons below, and the pod reasons that apply to a Job).
 
     *reason* is one of those above.  Something about the pod stops the
     controller admitting it as written (``Warning``):
@@ -1946,9 +2302,11 @@ async def emit_pending_pod_event(
         action=action,
         event_type=event_type,
         message=message,
+        involved_kind=involved_kind,
     )
     log.info("%s", kv(
-        event="k8s.event_emitted", ns=namespace, pod=pod_name, reason=reason,
+        event="k8s.event_emitted", ns=namespace,
+        **_subject_fields(involved_kind, pod_name), reason=reason,
         clabel=gpu_class, gpus=gpu_count,
     ))
 
@@ -2171,6 +2529,10 @@ class PodWatcher:
             ...  # event_type is "ADDED", "MODIFIED", or "DELETED"
     """
 
+    # What this watcher streams: "pods", or "jobs" for JobWatcher.  Picks the
+    # LIST function and how a watched object is named in the log.
+    _resource = "pods"
+
     def __init__(
         self,
         label_selector: str = "gpu-class",
@@ -2187,6 +2549,16 @@ class PodWatcher:
         self._retry_delay_s = retry_delay_s
         self._watch: Optional[watch.Watch] = None
         self._dropped = 0
+
+    def _list_function(self):
+        """The cluster-wide LIST this watcher seeds and watches with.
+
+        Resolved at call time, on the watch thread, so it follows whatever
+        client ``init_k8s`` (or a test) has installed.
+        """
+        if self._resource == "jobs":
+            return _batch_v1.list_job_for_all_namespaces
+        return _core_v1.list_pod_for_all_namespaces
 
     def _offer(self, queue: "asyncio.Queue", item: tuple[str, object]) -> None:
         """Enqueue *item*, dropping the oldest event if the queue is full.
@@ -2245,18 +2617,31 @@ class PodWatcher:
                             relist_reason = "resync"
                         # LIST — surfaces pods that exist before we started (or
                         # whose events a gap swallowed) by replaying them as ADDED.
-                        log.debug("%s", kv(
-                            event="k8s.list_pods", selector=self._label_selector,
-                            purpose="watch_seed", reason=relist_reason,
-                        ))
-                        pod_list = _core_v1.list_pod_for_all_namespaces(
+                        if self._resource == "jobs":
+                            log.debug("%s", kv(
+                                event="k8s.list_jobs", selector=self._label_selector,
+                                purpose="watch_seed", reason=relist_reason,
+                            ))
+                        else:
+                            log.debug("%s", kv(
+                                event="k8s.list_pods", selector=self._label_selector,
+                                purpose="watch_seed", reason=relist_reason,
+                            ))
+                        pod_list = self._list_function()(
                             label_selector=self._label_selector
                         )
-                        log.debug("%s", kv(
-                            event="k8s.list_pods_done", purpose="watch_seed",
-                            count=len(pod_list.items),
-                            rv=pod_list.metadata.resource_version,
-                        ))
+                        if self._resource == "jobs":
+                            log.debug("%s", kv(
+                                event="k8s.list_jobs_done", purpose="watch_seed",
+                                count=len(pod_list.items),
+                                rv=pod_list.metadata.resource_version,
+                            ))
+                        else:
+                            log.debug("%s", kv(
+                                event="k8s.list_pods_done", purpose="watch_seed",
+                                count=len(pod_list.items),
+                                rv=pod_list.metadata.resource_version,
+                            ))
                         for pod in pod_list.items:
                             loop.call_soon_threadsafe(self._offer, queue, ("ADDED", pod))
                         rv = pod_list.metadata.resource_version
@@ -2281,7 +2666,7 @@ class PodWatcher:
                     ))
                     progressed = False
                     for event in w.stream(
-                        _core_v1.list_pod_for_all_namespaces,
+                        self._list_function(),
                         label_selector=self._label_selector,
                         resource_version=rv,
                         timeout_seconds=self._watch_timeout_s,
@@ -2321,7 +2706,11 @@ class PodWatcher:
                             rv = new_rv
                         log.debug("%s", kv(
                             event="k8s.watch_event", watch_event=event["type"],
-                            ns=obj.metadata.namespace, pod=obj.metadata.name,
+                            ns=obj.metadata.namespace,
+                            **_subject_fields(
+                                "Job" if self._resource == "jobs" else "Pod",
+                                obj.metadata.name,
+                            ),
                         ))
                         loop.call_soon_threadsafe(self._offer, queue, (event["type"], obj))
                     # Clean close: the server honoured timeout_seconds.  A
@@ -2359,7 +2748,11 @@ class PodWatcher:
         # daemon it cannot hang interpreter exit / test teardown.  The stop_event
         # lets us unwind the reconnect loop promptly when the consumer stops
         # iterating (B7).
-        thread = threading.Thread(target=_run_watch, name="pod-watch", daemon=True)
+        thread = threading.Thread(
+            target=_run_watch,
+            name="job-watch" if self._resource == "jobs" else "pod-watch",
+            daemon=True,
+        )
         thread.start()
 
         try:
@@ -2378,6 +2771,27 @@ class PodWatcher:
                     w.stop()
                 except Exception:  # noqa: BLE001 — teardown must never raise
                     pass
+
+
+class JobWatcher(PodWatcher):
+    """The same LIST + WATCH stream as :class:`PodWatcher`, over Jobs.
+
+    Watches only the Jobs carrying the admission-mode label -- the opt-in is a
+    label precisely so the API server can filter for it -- with every protocol
+    property of the pod watch: resourceVersion continuity across clean closes,
+    an immediate re-LIST on 410, a periodic resync that replays every such Job
+    as ADDED, and a bounded drop-oldest queue.
+
+    Usage::
+
+        async for event_type, job in JobWatcher().events():
+            ...
+    """
+
+    _resource = "jobs"
+
+    def __init__(self, label_selector: str = JOB_ADMISSION_MODE_LABEL, **kwargs) -> None:
+        super().__init__(label_selector, **kwargs)
 
 
 # ---------------------------------------------------------------------------

@@ -93,6 +93,8 @@ pod UID, so `event=reservation.lease_created … poduid=X` in the app and
 | WARNING | `startup.capacity_audit_failed` | `err` | The synchronous first audit failed. |
 | INFO | `startup.node_feasibility` | `classes nodes` | The node inventory and tolerated pods guards 1b, 3 and 5 read were seeded before the pod watch started. Without it, its opening LIST replayed every pending pod into an admission batch judged against no data, and every guard failed open: a pod pinned to full nodes was granted a lease at every restart. |
 | WARNING | `startup.node_feasibility_failed` | `err` | That seed failed; the maps start empty (guards fail open) until the first queue tick fills them. |
+| INFO | `startup.jobs_seeded` | `count` | `JOB_ADMISSION_ENABLED`: the Jobs carrying `galends/admission-mode` were listed before the pod watch started, so none of their pods replayed by its opening LIST is routed as an ordinary pod. |
+| WARNING | `startup.jobs_seed_failed` | `err` | That LIST failed; the pod watch reads an unknown owner Job itself (`_owner_job`) and the Job watch's own LIST catches up. |
 | INFO | `startup.ready` | `loops` | All background loops running, named. |
 | CRITICAL | `task.crashed` | `task err` | A supervised background loop died with an unhandled exception; `GET /health` turns 503 so the liveness probe restarts the pod. No in-process restart. |
 | INFO | `shutdown.start` / `shutdown.complete` | — | |
@@ -400,6 +402,44 @@ were deliberately given different keys.
 
 ---
 
+## 11a. Jobs admitted as a whole — `app/main.py` (`job_watch_loop`, `job_admission_loop`)
+
+`JOB_ADMISSION_ENABLED` only.  A Job labelled `galends/admission-mode` is born suspended; the controller unsuspends it once
+every pod it runs at once is covered by one reservation, then admits each pod under it.  `job=` is the Job's name; what its
+owner is told goes on the Job as Events (`kubectl describe job`).
+
+| Level | `event=` | Fields | Notes |
+|---|---|---|---|
+| INFO | `job.seen` | `ns job mode clabel gpus job_pods gpus_per_pod` (+ `rid`) | First sight of a managed Job (watch event, startup LIST, or an owner-Job read). `gpus` is the whole Job's: `job_pods` × `gpus_per_pod`, derived from the spec. `rid` when it already runs under a reservation (a restart). |
+| INFO | `job.ignored` | `ns job reason` | It carries the label but another controller runs it: `reason=managed_by` (`spec.managedBy` names one) or `kueue` (Kueue's queue-name label). Left alone; its pods are ordinary pods. |
+| INFO | `job.admitted` | `ns job rid kind clabel gpus job_pods gpus_per_pod until` (+ `attempt`) | Unsuspended, in one patch with its record (`galends/booking-reference`, `-admitted-at`, `-admission-attempt`). `kind` is the reservation's (`booking`, or `on_demand` for a lease in its name); `until` the guarantee end. A `JobAdmitted` Event says so. |
+| WARNING | `job.admission_failed` | `ns job rid err` | The unsuspend patch failed; retried shortly. For an on-demand Job its lease is cancelled (`lease.admission_failed`). |
+| DEBUG | `job.waiting` / `job.blocked` | `ns job reason` (+ `rid`) | A pending booking-backed Job's verdict this pass: `waiting` (`not_open`, `full`) or `blocked` (`no_reservation`, `too_small`, `too_short`, `not_found`, `not_yours`, `not_a_booking`, `wrong_class`, `wrong_group`, `noshow`, `ended`). Its owner is told the same as an Event (`WaitingForReservation`, `ReservationFull`, `ReservationTooSmall`, `ReservationTooShort`, `NoReservation`, `ReservationUnavailable`). |
+| DEBUG | `job.not_admissible` | `ns job reason` | It cannot be admitted as written; `reason` lists the problems (`unknown_mode`, `no_gpu_class`, `no_gpu_request`, `no_pods`, `no_duration`, `bad_duration`, `no_reservation_id`, `bad_reservation_id`, `no_usage_group`, `on_demand_disabled`). Told as `JobNotAdmissible`. |
+| INFO | `job.held` | `ns job clabel guard slots job_pods gpus_per_pod reason` (+ `detail`) | Guard 5 for a whole Job: the free GPUs on the nodes it may use cannot hold all its pods at once (`slots` < `job_pods`). `reason=no_gang_fit` (busy: `WaitingForNode`) or `never_fits` (not even idle: `JobDoesNotFit`, or `NoMatchingNode` when its placement allows none); `detail` is its node selector / affinity when that narrows the class. |
+| INFO | `job.pod_held` | `ns pod job reason` | A managed Job's pod with nothing to be admitted under yet (`job_not_admitted`) or whose Job's reservation is not active (`reservation_gone`): held, never routed on its own. Admitted when its Job is. |
+| INFO | `job.started` | `ns job rid bound job_pods` | Every pod it runs at once is bound to a node; `galends/started-at` stamped, so the start timeout never applies again. |
+| WARNING | `job.annotate_failed` | `ns job err` | That stamp failed; retried next pass. |
+| INFO | `job.suspended` | `ns job reason attempt` (+ `rid`) | Suspended again (its pods stopped together, at no cost to its `backoffLimit`) and its record cleared; an on-demand lease it ran under is cancelled. `reason`: `not_admitted` (it was running without the controller's admission), `start_timeout` (its pods were not all bound within `JOB_START_TIMEOUT_SECONDS`; requeued with a growing backoff), `suspended_by_owner` (record cleared only, no Event), `preempted`, `reservation_lost` (a mid-window cancellation or owner change). A `JobSuspended` Event says why. |
+| WARNING | `job.suspend_failed` | `ns job reason err` | That patch failed; the next pass retries. |
+| INFO | `job.preempting` | `ns job clabel gpus job_pods detail` | A preemption victim (boundary or headroom) was one of this Job's pods: the whole Job is suspended instead of the pod deleted (`job.suspended reason=preempted` follows), and all its pods count as freed. |
+| INFO | `job.relinked` | `ns job rid until reason job_pods old.rid` | The Job, and each of its pods, moved onto another open booking its owner holds that takes the whole Job: its reservation was cancelled mid-window (`reason=replaced`, e.g. Extend) or it ran past its guarantee (`overstay`). |
+| WARNING | `job.relink_failed` | `ns job rid err` | The Job's own re-link patch failed; it stays where it was (and is evicted by suspension if its reservation is gone). |
+| INFO | `job.finished` | `ns job` (+ `rid`) | Its outcome is settled; the on-demand lease it ran under is cancelled (`lease.teardown reason=job_gone`). A booking is left alone. |
+| INFO | `job.forgotten` | `ns job reason` | Deleted; a lease it still held is cancelled. |
+| WARNING | `job.read_failed` | `ns job err` | The pod watch could not read a pod's owner Job; the pod is routed as an ordinary pod this time. |
+| ERROR | `job.event_failed` | `watch_event ns job err` | One Job watch event raised; the consumer carries on. |
+| ERROR | `job.pass_failed` | `err` | A Job admission pass raised; the next one runs on schedule. |
+
+`lease.teardown` also reports a Job's lease: `reason=job_gone` (the Job finished or was deleted) or `job_released` (it was
+suspended again).  `ondemand.candidate_added`, `ondemand.candidate_held`, `ondemand.withheld`, `lease.denied`,
+`lease.granted`, `lease.error`, `lease.admission_failed` and `ondemand.node_fit_retry` carry `job=` rather than `pod=` for an
+on-demand Job's one ask; `ondemand.node_fit_retry` then reports `slots job_pods` instead of `node_free claimed`.
+`interlock.holder_excluded reason=partial_gang` is a Job's pod stuck Pending while another pod of the same Job is bound:
+left to the Job's start timeout rather than pausing on-demand admission for the class.
+
+---
+
 ## 12. Inbound APIs — `app/main.py`
 
 | Level | `event=` | Fields | Notes |
@@ -430,19 +470,22 @@ DEBUG only, unless noted.
 | Level | `event=` | Fields |
 |---|---|---|
 | DEBUG | `k8s.read_pod` | `ns pod` |
+| DEBUG | `k8s.read_job` | `ns job` |
+| DEBUG | `k8s.list_jobs` / `k8s.list_jobs_done` | `selector purpose` (+ `reason`) / `purpose count` (+ `rv`) — the managed Jobs (`galends/admission-mode`): at startup (`purpose=job_seed`) and as the Job watch's seed and resync (`purpose=watch_seed`) |
+| DEBUG | `k8s.patch_job` | `ns job` (+ `suspend`) — a Job's admission patch (`suspend=false`, with its record) or suspension (`suspend=true`), or an annotation-only stamp |
 | DEBUG | `k8s.list_pods` / `k8s.list_pods_done` | `selector purpose` (+ `reason`) / `purpose count` (+ `rv`) — `reason` (watch seed only) is why a full re-LIST ran: `start`, `error`, `expired`, or `resync` |
 | DEBUG | `k8s.list_nodes` | `purpose` |
 | DEBUG | `k8s.node_inventory` | `clabel nodes total` — one line per class |
 | DEBUG | `k8s.node_capacity_forced` | `node total` — the node's `galends/force-node-capacity` annotation replaced its allocatable count |
 | DEBUG | `k8s.node_excluded` | `node reason` — a GPU node (one carrying a reservation taint) left out of the capacity snapshot; `reason` is `cordoned`, `deleting` or `not_ready` (its `Ready` condition is `False` or `Unknown`). Per snapshot, so it repeats while the node stays out |
 | DEBUG | `k8s.patch_pod` | `ns pod patch` + the patch's own fields |
-| DEBUG | `k8s.create_event` / `k8s.delete_pod` | `ns pod` (+ `reason`) |
+| DEBUG | `k8s.create_event` / `k8s.delete_pod` | `ns pod` (+ `reason`) — `job` instead of `pod` for an Event on a Job |
 | DEBUG | `pod.already_gone` | `ns pod status` (404 on delete) |
 | DEBUG | `pod.annotations_truncated` | `ns pod count` — the pod carries more `galends/*` annotations than a JIT admission ask forwards; `count` is how many keys were dropped (sorted order, so the same subset every attempt) |
 | WARNING | `k8s.node_allocatable_invalid` | `node resource value` — treated as 0 |
 | WARNING | `k8s.node_capacity_forced_invalid` | `node annotation value` — unparseable or negative `galends/force-node-capacity`; the node keeps its allocatable count |
 | WARNING | `pod.annotation_invalid` | `ns pod annotation value` — malformed `galends/minimum-runtime-seconds` or `galends/runtime-guarantee`. Where ignoring it changes what happens to the pod, its owner is told too: an `AnnotationIgnored` Event, or a reason inside `NoReservation` |
-| DEBUG | `k8s.watch_open` / `k8s.watch_event` | `selector rv timeout_s mode` / `watch_event ns pod` — `mode=seed` after a LIST, `mode=resume` when continuing from the last resourceVersion (no LIST, no replay) |
+| DEBUG | `k8s.watch_open` / `k8s.watch_event` | `selector rv timeout_s mode` / `watch_event ns pod` — `mode=seed` after a LIST, `mode=resume` when continuing from the last resourceVersion (no LIST, no replay). The Job watch logs the same, with `job` instead of `pod` |
 | DEBUG | `k8s.watch_bookmark` | `rv` — server bookmark advanced the resourceVersion; never forwarded as a pod event |
 | INFO | `k8s.watch_expired` | `rv` — HTTP 410: the resourceVersion expired server-side; re-LISTing immediately (no backoff) |
 | WARNING | `k8s.watch_dropped` | `dropped` — bounded event queue was full; the oldest event was discarded (first drop and every 100th; the periodic resync re-LIST heals the gap) |

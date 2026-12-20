@@ -458,6 +458,20 @@ Send a fresh `idempotency_key` per lease attempt (e.g. derived from the pod
 UID); replaying the same key returns the original reservation even after it was
 cancelled.
 
+**A lease for a whole Kubernetes Job.** The controller can admit a Job as a
+whole (its `JOB_ADMISSION_ENABLED`, a Job labelled `galends/admission-mode:
+on-demand`): it then asks for **one** lease covering every pod the Job runs at
+once — `gpu_count` is pods × GPUs per pod, `duration_seconds` the Job's own
+minimum runtime plus the buffer — and admits each of the Job's pods under that
+reservation. Nothing about the request changes: it is judged exactly as any
+lease, so `max_gpus_per_reservation` and the capacity tiers apply to the whole
+Job, and a grant is all its GPUs or none. The `idempotency_key` is the Job's
+UID, then `<job uid>.<n>` for its *n*-th admission attempt (a Job suspended
+again and requeued asks under a new key); `notes` names the Job and its shape.
+The lease is cancelled when the Job finishes or is deleted (`pod-terminated`),
+or when the controller suspends it again before it ran — its pods did not all
+start in time, or it was admitted under a booking instead (`controller-revoked`).
+
 #### Which denials are worth retrying
 
 A `409` does **not** mean "not feasible right now" — that is true of capacity and
@@ -605,8 +619,8 @@ reason. Requires a `read_write` service key (or an admin session).
 | `reason` | Meaning |
 |----------|---------|
 | `"no-show"` | The reservation holder never ran pods (applies to leases and to already-started bookings) |
-| `"controller-revoked"` | The controller released a lease grant it never admitted a pod under (e.g. a budget race, or controller shutdown) |
-| `"pod-terminated"` | The lease's pod finished, crashed, or was removed, so the controller released the now-unneeded lease |
+| `"controller-revoked"` | The controller released a lease grant it never admitted a pod under (e.g. a budget race, or controller shutdown) — or, for a lease covering a whole Job, one it suspended again (its pods did not all start in time, or were preempted) |
+| `"pod-terminated"` | The lease's pod finished, crashed, or was removed, so the controller released the now-unneeded lease. For a lease covering a whole Job: the Job finished or was deleted — never one of its pods ending, which the Job replaces |
 | `"superseded"` | The controller merged the lease's pod into the user's now-open matching booking; the lease is retired **penalty-exempt** (only already-consumed time is charged — the booking re-covers its remaining time). Same retention math as a `continue` source |
 
 Scope:
@@ -753,9 +767,9 @@ been waiting and on what its owner declared about the job.
 
 | Field | Meaning |
 |-------|---------|
-| `candidates[].pod_uid` | Opaque pod identifier; echoed back verbatim in the response (equals the create's `idempotency_key`) |
-| `candidates[].pod_created_at` | The pod's Kubernetes `metadata.creationTimestamp`, **UTC** — the same key the controller FIFO-orders its own batch by, so an age computed from it is real queueing delay rather than time since this batch was assembled |
-| `candidates[].pod_annotations` | Every `galends/`-prefixed annotation on the pod, as a string map. `{}` is legitimate — a pod covered by the controller's `DEFAULT_MINIMUM_RUNTIME_SECONDS` / `DEFAULT_USAGE_GROUP` declares nothing itself |
+| `candidates[].pod_uid` | Opaque pod identifier; echoed back verbatim in the response (equals the create's `idempotency_key`). For a candidate that is a whole Kubernetes Job (one lease for all its pods — see **Creating on-demand reservations**), the Job's lease key, and `gpu_count` is the whole Job's |
+| `candidates[].pod_created_at` | The pod's Kubernetes `metadata.creationTimestamp`, **UTC** — the same key the controller FIFO-orders its own batch by, so an age computed from it is real queueing delay rather than time since this batch was assembled. A Job's creation time, for a Job candidate |
+| `candidates[].pod_annotations` | Every `galends/`-prefixed annotation on the pod, as a string map. `{}` is legitimate — a pod covered by the controller's `DEFAULT_MINIMUM_RUNTIME_SECONDS` / `DEFAULT_USAGE_GROUP` declares nothing itself. A Job candidate carries the Job's own |
 | `candidates[].username` | Reservation owner the lease would be created for (the pod's namespace) |
 | `candidates[].group_name` | Usage group the lease would be created under |
 | `candidates[].gpu_class_id` | Numeric GPU-class id the lease would target |
