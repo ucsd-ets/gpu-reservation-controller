@@ -218,6 +218,11 @@ Four things about that loop:
 
 ## 2. Annotations the controller writes
 
+These are the controller's to write. On a cluster that runs the chart's
+admission policy (README, "Admission policy"), a pod cannot be created with
+any of them, and nobody but the controller can add, change or remove one on a
+running pod. The job inputs of §3 are not affected.
+
 | Key | Written | Value | Lifecycle |
 |-----|---------|-------|-----------|
 | `galends/booking-reference` | at admission | `res-<id>`, e.g. `res-4812` — the reservation the pod is running under | Rewritten when the pod is re-linked to another reservation (adoption / lease→booking merge). Its **presence is the signal that the controller manages this pod**. |

@@ -152,6 +152,64 @@ and `galends/guaranteed-until` — see **Runtime guarantees and demand-driven
 preemption** below — plus the **reservation facts** described next.  None of
 them is enforced by Kubernetes; all are informational only.
 
+### Who may write the toleration and the record: the admission policy
+
+The toleration and the `galends/` record above are what admission *is*: the
+controller adds them, and rebuilds occupancy and guarantees from them (see
+**In-memory state only**).  Kubernetes itself does not reserve either for the
+controller.  Whoever can create or edit a pod can write its tolerations
+(including one tolerating every taint), its `spec.nodeName` (which skips the
+scheduler, and with it the taint), and its annotations.  Owner checks such as
+`controller.owned_by` (lease teardown and merge cancel only a lease the pod's
+namespace holds) keep a record from reaching another user's reservation.  But
+no check of the annotation itself can tell the controller's write from anyone
+else's, so the chart can enforce that only the controller writes them.
+
+`helm/gpu-reservation-controller/templates/admission-policy.yaml` closes this
+with a **ValidatingAdmissionPolicy** (`admissionPolicy.enabled`, default off;
+Kubernetes 1.30+).  It covers pods, on CREATE and UPDATE, in every namespace
+but `exemptNamespaces` (plus the release namespace), or in those
+`namespaceSelector` picks.  From anyone but the controller's ServiceAccount
+(`system:serviceaccount:<release ns>:<serviceAccountName helper>`, as a
+`matchCondition`, plus `exemptUsers` / `exemptGroups`) it refuses:
+
+- the `gpu-class-reservation` toleration, or one tolerating every taint, on a new
+  pod, and either added to an existing one (tolerations can only be added on
+  update, so a rising count is the test);
+- any `galends/` annotation on a new pod except the job inputs, and any change
+  (add, edit, remove) to one on an existing pod;
+- with `denyNodeName` (on by default), `spec.nodeName` on a new pod.
+
+Three choices are load-bearing:
+
+- **Protected by prefix, inputs by allow-list.**  Every `galends/` key but the
+  three pod job inputs (`MIN_RUNTIME_ANNOTATION`, `RUNTIME_GUARANTEE_ANNOTATION`,
+  `USAGE_GROUP_ANNOTATION`) is the controller's, so a key the controller starts
+  writing later is protected without touching the policy.  A *new pod input*
+  must be added to the policy's `inputKeys`, or every pod using it is refused.
+  `tests/test_admission_policy.py` fails the build when the two drift, and pins
+  the toleration key to `TOLERATION_KEY`.
+- **Warn and Audit by default**, not Deny.  The likeliest casualty of a
+  cluster-wide pod policy is a node agent that tolerates every taint (a GPU
+  operator's DaemonSets) in a namespace nobody thought to exempt, and refusing
+  those breaks the GPU nodes themselves.  The operator runs it reporting-only,
+  exempts what it flags, then sets `validationActions: [Deny]`.
+- **Checked against a real API server.**  CEL is compiled and evaluated only by
+  kube-apiserver, and a mistake there refuses every pod or none.
+  `scripts/check_admission_policy.sh` starts etcd and kube-apiserver alone (no
+  scheduler, controller-manager or kubelet: admission runs in the API server),
+  installs the rendered policy with Deny, and checks each case both ways as a
+  user, as the controller and in an exempt namespace.  The `admission-policy` CI
+  job runs it on Kubernetes 1.30 and 1.32.  It is not a prerequisite of the image
+  build, since the policy is opt-in.
+
+**Not covered**: namespaces the binding exempts; anyone who can bind pods
+(`pods/binding`) or edit the policy and its binding; and a Job's own record
+annotations (Job admission is a separate feature).  **RBAC**: the chart's
+install needs permission to create `validatingadmissionpolicies` and
+`validatingadmissionpolicybindings`, cluster-scoped; the controller's
+ServiceAccount needs nothing new.
+
 ### Reservation-fact annotations
 
 `booking-reference` names *which* reservation a pod runs under, but an in-pod

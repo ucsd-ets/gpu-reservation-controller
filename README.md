@@ -1012,6 +1012,64 @@ already performs.  Changes take effect on the next snapshot: within
 `QUEUE_PROCESSOR_INTERVAL` (300 s) for the admission guards, and one
 `CAPACITY_CHECK_INTERVAL` (3600 s) for the audit.
 
+### 6 — Admission policy (optional, Kubernetes 1.30+)
+
+The taint keeps a pod off the reserved GPU nodes until the controller admits it.
+But a taint holds only against pods that lack the toleration, and in a namespace
+where users can create or edit pods, nothing stops them adding it:
+- the `gpu-class-reservation` toleration itself, or one tolerating every taint;
+- or a `spec.nodeName` that binds the pod to a node directly, skipping the
+  scheduler that enforces the taint.
+
+Likewise, the `galends/` annotations the controller records on an admitted pod —
+the reservation it runs under, its guarantee, its termination warning — can be
+edited by the pod's owner like any other annotation.
+
+The chart ships a **ValidatingAdmissionPolicy** that lets only the controller's
+own ServiceAccount do any of that. It is off by default:
+
+```bash
+helm upgrade gpu-reservation-controller helm/gpu-reservation-controller \
+  --reuse-values --set admissionPolicy.enabled=true
+```
+
+In the namespaces it covers, it refuses the following, from anyone other than
+the controller (and `admissionPolicy.exemptUsers` / `exemptGroups`):
+
+- A pod created with the `gpu-class-reservation` toleration, or with one
+  tolerating every taint (`operator: Exists` with no key). Adding either to an
+  existing pod is refused too.
+- A pod created with a controller-written `galends/` annotation, and any change
+  to one on an existing pod: adding, changing or removing it. The job inputs
+  `galends/minimum-runtime-seconds`, `galends/runtime-guarantee` and
+  `galends/usage-group` stay free to write.
+- With `admissionPolicy.denyNodeName` (on by default), a pod created with
+  `spec.nodeName` set.
+
+**Roll it out in two steps.**
+
+1. It starts with `validationActions: ["Warn", "Audit"]`, so nothing is refused
+   yet. A request it would refuse gets a warning, which kubectl prints, and an
+   audit annotation.
+2. Look at what those warnings flag. The usual catch is node agents that
+   tolerate every taint, such as a GPU operator or a monitoring DaemonSet. Add
+   their namespaces to `admissionPolicy.exemptNamespaces`, or choose the covered
+   namespaces with `admissionPolicy.namespaceSelector` instead.
+   `kube-system`, `kube-public`, `kube-node-lease` and the release namespace are
+   exempt already.
+
+Once nothing legitimate is flagged, switch it to refusing:
+
+```bash
+helm upgrade gpu-reservation-controller helm/gpu-reservation-controller \
+  --reuse-values --set 'admissionPolicy.validationActions={Deny}'
+```
+
+A user who copies an admitted pod's manifest into a new pod, toleration and
+annotations included, is refused. The message names the annotations to remove.
+`scripts/check_admission_policy.sh` checks the policy against a real
+kube-apiserver; CI runs it on Kubernetes 1.30 and 1.32.
+
 ---
 
 ## Pod requirements
@@ -1068,7 +1126,12 @@ gpu-reservation-controller/
 │   ├── k8s_client.py         Kubernetes client wrapper (watch, patch, occupancy snapshot)
 │   └── controller.py         Shared state, queue, matching, window arithmetic
 ├── tests/                    pytest suite (controller logic, guards, no-show, JIT leases)
-├── helm/gpu-reservation-controller/  Helm chart (Deployment, RBAC, Service)
+├── helm/gpu-reservation-controller/  Helm chart (Deployment, RBAC, Service,
+│                         optional admission policy)
+├── scripts/
+│   ├── check_admission_policy.sh  Checks the chart's admission policy against
+│   │                         a real kube-apiserver (CI runs it)
+│   └── sync_shared_artifacts.py   Checks/updates the docs shared with gpu-reservation-app
 ├── docs/
 │   ├── RESERVATION-API.md    Reservation management API specification
 │   │                         (identical copy of docs/contracts/RESERVATION-API.md

@@ -87,6 +87,12 @@ jobs:
           # The defect rank 11 was about: an unqualified repository silently
           # becoming a docker.io/library reference.
           grep -q 'image: "ghcr.io/' /tmp/rendered-defaults.yaml
+          # The admission policy is opt-in: a default install must not refuse
+          # any pod.
+          if grep -q 'kind: ValidatingAdmissionPolicy' /tmp/rendered-defaults.yaml; then
+            echo "::error::the admission policy renders by default"
+            exit 1
+          fi
 
       # The optional blocks are empty by default, so the render above proves
       # nothing about them. imagePullSecrets in particular is new and is exactly
@@ -102,6 +108,9 @@ jobs:
             --set config.podSchedulingGateName=gpu-reservation \
             --set config.timezone=America/Los_Angeles \
             --set config.supportContact=gpu-help@example.edu \
+            --set admissionPolicy.enabled=true \
+            --set 'admissionPolicy.exemptGroups={gpu-admins}' \
+            --set 'admissionPolicy.exemptUsers={admin@example.edu}' \
             > /tmp/rendered-full.yaml
           grep -q 'imagePullSecrets:' /tmp/rendered-full.yaml
           grep -q 'name: ghcr-pull-secret' /tmp/rendered-full.yaml
@@ -109,6 +118,9 @@ jobs:
           grep -q 'REQUIRED_GROUP_LABEL' /tmp/rendered-full.yaml
           grep -q 'DEFAULT_USAGE_GROUP' /tmp/rendered-full.yaml
           grep -q 'SUPPORT_CONTACT' /tmp/rendered-full.yaml
+          grep -qx 'kind: ValidatingAdmissionPolicy' /tmp/rendered-full.yaml
+          grep -qx 'kind: ValidatingAdmissionPolicyBinding' /tmp/rendered-full.yaml
+          grep -q 'not-exempt-group' /tmp/rendered-full.yaml
 
       # The chart's one `required` guard. Asserting it fires keeps it from
       # decaying into a default that silently deploys a controller pointed at
@@ -121,6 +133,72 @@ jobs:
             exit 1
           fi
           echo "required guard fired as expected"
+
+  # Checks the chart's admission policy against a real kube-apiserver: its CEL
+  # is compiled and evaluated only there, and a mistake in it either refuses
+  # every pod or none. etcd and kube-apiserver alone are enough, because
+  # admission runs in the API server. The oldest Kubernetes the policy supports
+  # (admissionregistration.k8s.io/v1 went GA in 1.30) and a current one.
+  # Not a prerequisite of the image build: the policy is opt-in, and its
+  # template's consistency with the code is also pinned by
+  # tests/test_admission_policy.py.
+  admission-policy:
+    name: Check admission policy (Kubernetes ${{ matrix.kubernetes }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        kubernetes: ["1.30", "1.32"]
+    env:
+      ETCD_VERSION: v3.5.17
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Helm (latest stable)
+        uses: azure/setup-helm@v4
+        with:
+          version: latest
+
+      - name: Fetch etcd, kube-apiserver and kubectl
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/k8s"
+          cd "$RUNNER_TEMP/k8s"
+          version=$(curl -sSfL "https://dl.k8s.io/release/stable-${{ matrix.kubernetes }}.txt")
+          for bin in kube-apiserver kubectl; do
+            curl -sSfLo "$bin" "https://dl.k8s.io/release/${version}/bin/linux/amd64/${bin}"
+            echo "$(curl -sSfL "https://dl.k8s.io/release/${version}/bin/linux/amd64/${bin}.sha256")  ${bin}" \
+              | sha256sum -c -
+            chmod +x "$bin"
+          done
+          tarball="etcd-${ETCD_VERSION}-linux-amd64.tar.gz"
+          curl -sSfLO "https://github.com/etcd-io/etcd/releases/download/${ETCD_VERSION}/${tarball}"
+          curl -sSfL "https://github.com/etcd-io/etcd/releases/download/${ETCD_VERSION}/SHA256SUMS" \
+            | grep " ${tarball}\$" | sha256sum -c -
+          tar xzf "$tarball" --strip-components=1 "etcd-${ETCD_VERSION}-linux-amd64/etcd"
+          ./kube-apiserver --version
+
+      - name: Render the policy, refusing
+        run: |
+          helm template gpu-reservation-controller helm/gpu-reservation-controller \
+            --namespace gpu-res \
+            --set reservationApiUrl=https://gpures.example.edu \
+            --set admissionPolicy.enabled=true \
+            --set 'admissionPolicy.validationActions={Deny}' \
+            --set 'admissionPolicy.exemptGroups={gpu-admins}' \
+            --show-only templates/admission-policy.yaml \
+            > "$RUNNER_TEMP/policy.yaml"
+
+      - name: Check what it refuses and what it lets through
+        env:
+          EXEMPT_GROUP: gpu-admins
+        run: |
+          scripts/check_admission_policy.sh "$RUNNER_TEMP/k8s" "$RUNNER_TEMP/policy.yaml" \
+            system:serviceaccount:gpu-res:gpu-reservation-controller
 
   build-and-push-image:
     runs-on: ubuntu-latest

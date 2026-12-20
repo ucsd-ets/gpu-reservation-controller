@@ -1,0 +1,131 @@
+{{- if .Values.admissionPolicy.enabled }}
+{{- /*
+A ValidatingAdmissionPolicy (Kubernetes 1.30+) that lets only the controller
+put a pod onto the reserved GPU nodes and write the annotations it records on a
+pod.  See README, "Admission policy".
+
+tests/test_admission_policy.py keeps the toleration key and the input
+annotations below equal to the controller's own constants, so the policy cannot
+drift from the code it protects.
+*/}}
+{{- $controller := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "gpu-reservation-controller.serviceAccountName" .) }}
+{{- $exemptUsers := append (.Values.admissionPolicy.exemptUsers | default list) $controller }}
+{{- $exemptGroups := .Values.admissionPolicy.exemptGroups | default list }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "gpu-reservation-controller.fullname" . }}-pods
+  labels:
+    {{- include "gpu-reservation-controller.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  matchConditions:
+    # The controller writes all of this itself, by patching the pods it admits.
+    - name: not-exempt-user
+      expression: >-
+        !(request.userInfo.username in {{ $exemptUsers | toJson }})
+    {{- if $exemptGroups }}
+    - name: not-exempt-group
+      expression: >-
+        !request.userInfo.groups.exists(g, g in {{ $exemptGroups | toJson }})
+    {{- end }}
+  variables:
+    - name: annotations
+      expression: >-
+        has(object.metadata.annotations) ? object.metadata.annotations : {}
+    - name: oldAnnotations
+      expression: >-
+        oldObject != null && has(oldObject.metadata.annotations)
+        ? oldObject.metadata.annotations : {}
+    # The job inputs a pod's author writes (docs/POD-ANNOTATIONS.md §3).  Every
+    # other galends/ annotation on a pod is the controller's record.
+    - name: inputKeys
+      expression: >-
+        ['galends/minimum-runtime-seconds', 'galends/runtime-guarantee', 'galends/usage-group']
+    - name: recorded
+      expression: >-
+        variables.annotations.filter(k, k.startsWith('galends/') && !(k in variables.inputKeys))
+    - name: oldRecorded
+      expression: >-
+        variables.oldAnnotations.filter(k, k.startsWith('galends/') && !(k in variables.inputKeys))
+    # The reservation toleration, or one that tolerates every taint (and so the
+    # reservation taint too).
+    - name: reservationTolerations
+      expression: >-
+        (has(object.spec.tolerations) ? object.spec.tolerations : []).filter(t,
+        (has(t.key) && t.key == 'gpu-class-reservation')
+        || ((!has(t.key) || t.key == '') && has(t.operator) && t.operator == 'Exists'))
+    - name: oldReservationTolerations
+      expression: >-
+        oldObject == null ? 0 :
+        size((has(oldObject.spec.tolerations) ? oldObject.spec.tolerations : []).filter(t,
+        (has(t.key) && t.key == 'gpu-class-reservation')
+        || ((!has(t.key) || t.key == '') && has(t.operator) && t.operator == 'Exists')))
+  validations:
+    - expression: >-
+        request.operation != 'CREATE' || size(variables.reservationTolerations) == 0
+      reason: Forbidden
+      message: >-
+        A pod may not be created with the gpu-class-reservation toleration, or
+        one tolerating every taint: the GPU reservation controller adds the
+        toleration itself when it admits the pod.
+    - expression: >-
+        request.operation != 'UPDATE'
+        || size(variables.reservationTolerations) <= variables.oldReservationTolerations
+      reason: Forbidden
+      message: >-
+        Only the GPU reservation controller may add the gpu-class-reservation
+        toleration to a pod.
+    - expression: >-
+        request.operation != 'CREATE' || size(variables.recorded) == 0
+      reason: Forbidden
+      messageExpression: >-
+        'These annotations are written by the GPU reservation controller and may
+        not be set on a new pod: ' + variables.recorded.join(', ')
+    - expression: >-
+        request.operation != 'UPDATE'
+        || (variables.recorded.all(k, k in variables.oldAnnotations
+            && variables.oldAnnotations[k] == variables.annotations[k])
+          && variables.oldRecorded.all(k, k in variables.annotations))
+      reason: Forbidden
+      message: >-
+        Only the GPU reservation controller may add, change or remove its
+        galends/ annotations on a pod. The job inputs
+        galends/minimum-runtime-seconds, galends/runtime-guarantee and
+        galends/usage-group are not affected.
+    {{- if .Values.admissionPolicy.denyNodeName }}
+    - expression: >-
+        request.operation != 'CREATE' || !has(object.spec.nodeName) || object.spec.nodeName == ''
+      reason: Forbidden
+      message: >-
+        A pod may not be created with spec.nodeName set: binding a pod to a node
+        directly skips the scheduler, and with it the taints that keep pods off
+        the reserved GPU nodes until they are admitted.
+    {{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "gpu-reservation-controller.fullname" . }}-pods
+  labels:
+    {{- include "gpu-reservation-controller.labels" . | nindent 4 }}
+spec:
+  policyName: {{ include "gpu-reservation-controller.fullname" . }}-pods
+  validationActions: {{ .Values.admissionPolicy.validationActions | toJson }}
+  matchResources:
+    namespaceSelector:
+      {{- if .Values.admissionPolicy.namespaceSelector }}
+      {{- toYaml .Values.admissionPolicy.namespaceSelector | nindent 6 }}
+      {{- else }}
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: {{ append (.Values.admissionPolicy.exemptNamespaces | default list) .Release.Namespace | uniq | toJson }}
+      {{- end }}
+{{- end }}
