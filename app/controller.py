@@ -2335,6 +2335,63 @@ class ControllerState:
             if self.pod_jobs.get(uid) == job_uid
         )
 
+    def job_record_mismatch(
+        self, job: ManagedJob, r: ReservationResponse
+    ) -> Optional[str]:
+        """Why *job*'s admission record may not name *r*, or ``None`` if it may.
+
+        ``not_yours``, ``not_a_booking`` (a best-effort stub), ``wrong_class``
+        or ``wrong_group``: the checks a reservation the controller could have
+        admitted the Job under passes.  See ``job_record_check``.
+        """
+        if r.user is None or r.user.username != job.namespace:
+            return "not_yours"
+        if r.kind not in ("booking", "on_demand"):
+            return "not_a_booking"
+        if self._effective_label(r) != job.gpu_class_label:
+            return "wrong_class"
+        if not self._group_ok(r, job.group_label):
+            return "wrong_group"
+        return None
+
+    def job_record_check(
+        self, job: ManagedJob
+    ) -> tuple[Optional[ReservationResponse], Optional[str]]:
+        """The reservation *job*'s admission record names, if the controller
+        may act on it: ``(reservation, None)``.
+
+        The record -- ``galends/booking-reference`` on the Job -- is what the
+        controller wrote when it admitted the Job, and what it reads back after
+        a restart.  But it is an annotation, which the Job's owner can write as
+        freely as the controller can.  So it is honoured only for a reservation
+        the controller could have admitted the Job under: the Job's owner's, a
+        booking or an on-demand lease, of the Job's GPU class and, under
+        ``REQUIRED_GROUP_LABEL``, its usage group.  A record naming anything
+        else admits no pod under it, claims none of its GPUs, vouches for it
+        against no-show, and gets no lease cancelled: ``(None, reason)``
+        (``job_record_mismatch``).  ``(None, None)`` when there is no record, or
+        the reservation it names is not active (or not known yet) -- which is
+        no evidence of anything.
+        """
+        rid = job.admitted_reservation_id
+        if rid is None:
+            return None, None
+        r = next(
+            (x for x in self.reservations if x.id == rid and x.status == "active"),
+            None,
+        )
+        if r is None:
+            return None, None
+        mismatch = self.job_record_mismatch(job, r)
+        if mismatch is not None:
+            return None, mismatch
+        return r, None
+
+    def job_record_reservation(self, job: ManagedJob) -> Optional[ReservationResponse]:
+        """The active reservation *job*'s record names and may name, or ``None``
+        (``job_record_check``)."""
+        return self.job_record_check(job)[0]
+
     def job_claim(self, job: ManagedJob) -> int:
         """GPUs an admitted Job holds on its reservation beyond what its pods
         occupy: its pods not yet admitted, or being replaced.
@@ -2344,13 +2401,16 @@ class ControllerState:
         owner's notebook) passes the same "8 GPUs free" check before the first
         Job has any pods, both start, and two gangs split one booking 4+4 and
         deadlock.  It shrinks as the Job's completions are met
-        (``pod_target``) and ends when the Job finishes or is suspended.
+        (``pod_target``) and ends when the Job finishes or is suspended.  A Job
+        whose record names a reservation it may not (``job_record_check``)
+        claims nothing.
         """
         if not job.admitted:
             return 0
-        rid = job.admitted_reservation_id
-        assert rid is not None
-        return max(0, job.total_gpus - self.job_gpus_on(job.uid, rid))
+        r = self.job_record_reservation(job)
+        if r is None:
+            return 0
+        return max(0, job.total_gpus - self.job_gpus_on(job.uid, r.id))
 
     def job_claims_on(
         self, reservation_id: int, *, exclude_job: Optional[str] = None
@@ -2366,8 +2426,9 @@ class ControllerState:
     def job_vouched_reservation_ids(self) -> list[int]:
         """Reservations a managed Job vouches for against no-show.
 
-        An admitted Job's, whose pods may not all be admitted yet; and the
-        booking a pending reservation-mode Job has chosen and is waiting for --
+        An admitted Job's, whose pods may not all be admitted yet (if its record
+        may name it: ``job_record_check``); and the booking a pending
+        reservation-mode Job has chosen and is waiting for --
         held suspended, perhaps by the controller's own check that its pods
         would fit, while its owner has done everything asked of them.  Without
         this a booking could be cancelled as a no-show from under a Job that
@@ -2375,8 +2436,10 @@ class ControllerState:
         """
         ids: list[int] = []
         for job in self.jobs.values():
-            if job.admitted and job.admitted_reservation_id is not None:
-                ids.append(job.admitted_reservation_id)
+            if job.admitted:
+                r = self.job_record_reservation(job)
+                if r is not None:
+                    ids.append(r.id)
             elif job.pending and job.target_reservation_id is not None:
                 ids.append(job.target_reservation_id)
         return ids
@@ -2515,6 +2578,9 @@ class ControllerState:
                 sizes.append(p.gpu_count)
         for job in self.jobs.values():
             if not job.admitted or job.gpu_class_label != gpu_class or job.uid == exclude_uid:
+                continue
+            if self.job_record_reservation(job) is None:
+                # Its pods would be held, not admitted: they take no node.
                 continue
             missing = job.pod_target - present.get(job.uid, 0)
             if missing > 0 and job.gpus_per_pod > 0 and overlaps(job.placement):

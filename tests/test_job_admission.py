@@ -130,11 +130,11 @@ def _booking(res_id, *, start=None, end=None, gpus=4, username=USERNAME, group=N
     )
 
 
-def _lease(res_id, *, gpus=4, status="active", minutes=60):
+def _lease(res_id, *, gpus=4, status="active", minutes=60, username=USERNAME):
     return reservation(
         res_id, start_utc=NOW, end_utc=NOW + timedelta(minutes=minutes),
         kind="on_demand", gpu_count=gpus, gpu_class_label=GPU_CLASS_LABEL,
-        username=USERNAME, status=status, with_user=True,
+        username=username, status=status, with_user=True,
     )
 
 
@@ -492,6 +492,164 @@ class TestPlanJobReservation:
         state = _state(_booking(5, start=NOW + timedelta(hours=1), end=NOW + timedelta(hours=3)))
         job = _managed(mode="reservation-id", reservation_id=5, runtime=None)
         assert state.plan_job_reservation(job, NOW).reason == "not_open"
+
+
+# ---------------------------------------------------------------------------
+# A record the controller did not write
+# ---------------------------------------------------------------------------
+
+
+OTHER_USER = "mallory"
+OTHER_CLASS_ID = GPU_CLASS_ID + 1
+
+
+class TestForgedRecord:
+    """The Job's record (``galends/booking-reference``) is an annotation its
+    owner can write as freely as the controller can.  One naming a reservation
+    the controller would never have admitted the Job under -- another user's,
+    another class's -- is acted on for nothing: no pod is admitted under it,
+    none of its GPUs are claimed or its nodes counted, it vouches for nothing
+    against no-show, and no lease it names is cancelled.  Each case has its
+    control: the same Job on its owner's own reservation does all of those."""
+
+    def test_it_claims_nothing_on_another_users_booking(self):
+        theirs = _booking(1, gpus=8, username=OTHER_USER)
+        state = _state(theirs)
+        job = _managed(pods=2, gpus=2, admitted=1, suspended=False)
+        state.jobs["job-1"] = job
+
+        assert state.job_record_check(job) == (None, "not_yours")
+        assert state.job_claim(job) == 0
+        assert state.available(theirs) == 8
+        assert state.job_vouched_reservation_ids() == []
+
+        state.reservations = [_booking(1, gpus=8)]
+        assert state.job_record_reservation(job) is not None
+        assert state.job_claim(job) == 4
+        assert state.job_vouched_reservation_ids() == [1]
+
+    def test_it_counts_no_node_claim(self):
+        state = _state(_booking(1, gpus=8, username=OTHER_USER))
+        state.node_free_by_node_class = {GPU_CLASS_LABEL: {"n1": 8}}
+        state.jobs["job-1"] = _managed(pods=2, gpus=2, admitted=1, suspended=False)
+
+        assert state.node_claim_sizes(GPU_CLASS_LABEL, None) == []
+
+        state.reservations = [_booking(1, gpus=8)]
+        assert state.node_claim_sizes(GPU_CLASS_LABEL, None) == [2, 2]
+
+    def test_another_class_is_no_better(self):
+        other = _booking(1, gpus=8, gpu_class_id=OTHER_CLASS_ID)
+        state = _state(other)
+        state.gpu_class_labels[OTHER_CLASS_ID] = "a100"
+        job = _managed(pods=2, gpus=2, admitted=1, suspended=False)
+        state.jobs["job-1"] = job
+
+        assert state.job_record_check(job) == (None, "wrong_class")
+        assert state.available(other) == 8
+
+    def test_a_record_naming_nothing_known_is_not_evidence_of_anything(self):
+        # A reservation not fetched yet, or gone: no mismatch to report.
+        state = _state()
+        job = _managed(pods=2, gpus=2, admitted=99, suspended=False)
+        assert state.job_record_check(job) == (None, None)
+
+    def test_its_pods_are_held_not_admitted(self, monkeypatch, caplog):
+        m = _main(monkeypatch)
+        obj = _job_obj(suspend=False, annotations={
+            "galends/minimum-runtime-seconds": "3600", "galends/booking-reference": "res-1",
+        })
+        pods = {"p1": _pod("p1")}
+        rec = _wire(monkeypatch, m, _JobApi(obj), pods=pods)
+        config = _config()
+        state = _state(_booking(1, gpus=8, username=OTHER_USER))
+        job = _install(state, m, obj, config)
+
+        with caplog.at_level("WARNING"):
+            asyncio.run(m._route_job_pod(
+                state, config, pods["p1"], job, 2, GPU_CLASS_LABEL, None,
+            ))
+
+        assert "p1" in state.held_job_pods and "p1" not in state.task_queue
+        assert rec.tolerated == [] and state.occupancy.get(1) is None
+        assert "event=job.record_invalid" in caplog.text
+        assert "reason=not_yours" in caplog.text
+
+    def test_its_pods_are_admitted_under_its_owners_own_reservation(self, monkeypatch):
+        m = _main(monkeypatch)
+        obj = _job_obj(suspend=False, annotations={
+            "galends/minimum-runtime-seconds": "3600", "galends/booking-reference": "res-1",
+        })
+        pods = {"p1": _pod("p1")}
+        rec = _wire(monkeypatch, m, _JobApi(obj), pods=pods)
+        config = _config()
+        state = _state(_booking(1, gpus=8))
+        job = _install(state, m, obj, config)
+
+        asyncio.run(m._route_job_pod(state, config, pods["p1"], job, 2, GPU_CLASS_LABEL, None))
+
+        assert rec.tolerated == [("train-p1", "res-1")]
+
+    @pytest.mark.parametrize("owner,cancels", [
+        (OTHER_USER, []), (USERNAME, [(61, "controller-revoked")]),
+    ])
+    def test_holding_it_cancels_only_its_owners_lease(self, monkeypatch, owner, cancels):
+        m = _main(monkeypatch)
+        obj = _job_obj(mode="on-demand", suspend=False, annotations={
+            "galends/minimum-runtime-seconds": "3600", "galends/usage-group": GROUP_NAME,
+            "galends/booking-reference": "res-61", "galends/admission-hold": "true",
+        })
+        api = _JobApi(obj)
+        _wire(monkeypatch, m, api)
+        config = _config()
+        state = _state(_lease(61, gpus=4, username=owner))
+        _install(state, m, obj, config)
+        client = _Client()
+
+        asyncio.run(m._run_job_admission(state, client, config))
+
+        assert api.patches[-1][0] is True  # suspended either way
+        assert client.cancels == cancels
+
+    @pytest.mark.parametrize("owner,cancels", [
+        (OTHER_USER, []), (USERNAME, [(62, "pod-terminated")]),
+    ])
+    def test_finishing_cancels_only_its_owners_lease(self, monkeypatch, owner, cancels):
+        m = _main(monkeypatch)
+        _wire(monkeypatch, m)
+        config = _config()
+        state = _state(_lease(62, gpus=4, username=owner))
+        done = _job_obj(mode="on-demand", suspend=False, conditions=[
+            SimpleNamespace(type="Complete", status="True"),
+        ], annotations={"galends/booking-reference": "res-62"})
+        client = _Client()
+
+        asyncio.run(m._handle_job_event(state, client, config, "MODIFIED", done))
+
+        assert client.cancels == cancels
+
+    @pytest.mark.parametrize("owner,cancels", [
+        (OTHER_USER, []), (USERNAME, [(63, "pod-terminated")]),
+    ])
+    def test_deleting_it_cancels_only_its_owners_lease(self, monkeypatch, owner, cancels):
+        m = _main(monkeypatch)
+        _wire(monkeypatch, m)
+        config = _config()
+        state = _state(_lease(63, gpus=4, username=owner))
+        obj = _job_obj(mode="on-demand", suspend=False, annotations={
+            "galends/booking-reference": "res-63",
+        })
+        _install(state, m, obj, config)
+
+        async def lookup_job(name, namespace, uid):
+            return "gone", None
+
+        monkeypatch.setattr(m, "lookup_job", lookup_job)
+        client = _Client()
+
+        asyncio.run(m._handle_job_event(state, client, config, "DELETED", obj))
+
+        assert client.cancels == cancels
 
 
 # ---------------------------------------------------------------------------
@@ -1174,7 +1332,7 @@ class TestReconcileMissedDeletes:
 
 class TestJobNodeClaims:
     def test_an_admitted_jobs_missing_pods_are_claims(self):
-        state = _state()
+        state = _state(_booking(1, gpus=4))
         state.install_node_inventory({GPU_CLASS_LABEL: {"a": 4}}, {})
         state.jobs["job-1"] = _managed(pods=2, gpus=2, admitted=1, suspended=False)
         assert sorted(state.node_claim_sizes(GPU_CLASS_LABEL, None)) == [2, 2]
@@ -1185,7 +1343,7 @@ class TestJobNodeClaims:
 
     def test_two_jobs_are_not_unsuspended_onto_one_opening(self, monkeypatch):
         m = _main(monkeypatch)
-        state = _state()
+        state = _state(_booking(1, gpus=4))
         # Room for exactly one Job of 2 pods x 2 GPUs.
         state.install_node_inventory({GPU_CLASS_LABEL: {"a": 2, "b": 2}}, {})
         state.jobs["job-1"] = _managed("job-1", pods=2, gpus=2, admitted=1, suspended=False)

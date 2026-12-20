@@ -2116,9 +2116,17 @@ decision still stands (`job.patch_conflict`).  `upsert_job` ignores a report of 
 cannot undo it.  The Job's **own annotations are its record**, written in the
 same patch that changes `spec.suspend`: `galends/booking-reference` (what it runs
 under), `galends/admitted-at`, `galends/admission-attempt`, and once every pod is
-bound, `galends/started-at`.  So a restart reads every Job's standing back.  The
-pod template is never modified, so nothing depends on mutable scheduling
-directives (frozen once a Job first starts, before Kubernetes 1.36).
+bound, `galends/started-at`.  So a restart reads every Job's standing back.
+Because the record is an annotation the Job's owner can write too, it is
+honoured only for a reservation the controller could have admitted the Job
+under -- active, its owner's, a booking or lease, of its class and (under
+`REQUIRED_GROUP_LABEL`) its group (`ControllerState.job_record_check`).  A
+hand-written record naming another user's reservation admits no pod under
+it, claims none of its GPUs or nodes, vouches for nothing against no-show,
+and gets no lease cancelled (`job.record_invalid`); the Job's pods are held
+until the start timeout suspends it.  The pod template is never modified, so
+nothing depends on mutable scheduling directives (frozen once a Job first
+starts, before Kubernetes 1.36).
 
 **Admission** (`job_admission_loop` → `_run_job_admission`, every
 `JOB_ADMISSION_INTERVAL` s, woken by any Job event, a reservation change or a

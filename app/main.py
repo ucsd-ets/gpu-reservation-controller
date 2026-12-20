@@ -3730,18 +3730,16 @@ def _job_reservation(state: ControllerState, job: ManagedJob) -> Optional[Reserv
     """The live reservation an admitted Job runs under, or ``None`` -- also once
     its window has ended: a pod the Job creates after that (a replacement) has
     nothing left to be admitted under, and is held rather than queued for a
-    window that will never open again."""
+    window that will never open again.  And when the Job's record names a
+    reservation it may not (``ControllerState.job_record_check``): the record
+    is an annotation its owner can write, so it admits nothing under another
+    user's reservation, or another class's."""
     if not job.admitted:
         return None
-    now = datetime.now(timezone.utc)
-    return next(
-        (
-            r for r in state.reservations
-            if r.id == job.admitted_reservation_id and r.status == "active"
-            and now < slot_end(r)
-        ),
-        None,
-    )
+    r = state.job_record_reservation(job)
+    if r is None or datetime.now(timezone.utc) >= slot_end(r):
+        return None
+    return r
 
 
 async def _owner_job(
@@ -3824,9 +3822,21 @@ async def _route_job_pod(
                 gpu_class_label=gpu_class_label, gpu_requested=gpu_count,
                 job_uid=job.uid, group_label=group_label,
             )
+            mismatch = state.job_record_check(job)[1] if job.admitted else None
+            if mismatch is not None:
+                # A record the controller did not write, or one gone stale under
+                # an ownership change: either way nothing is admitted under it.
+                log.warning("%s", kv(
+                    event="job.record_invalid", ns=job.namespace, job=job.name,
+                    rid=job.admitted_reservation_id, reason=mismatch,
+                ))
             log.info("%s", kv(
                 event="job.pod_held", ns=namespace, pod=name, job=job.name,
-                reason="job_not_admitted" if not job.admitted else "reservation_gone",
+                reason=(
+                    "job_not_admitted" if not job.admitted
+                    else "record_invalid" if mismatch is not None
+                    else "reservation_gone"
+                ),
             ))
         # A Job running without having been admitted is the pass's to suspend.
         if not job.suspended and job.admitted_reservation_id is None:
@@ -4349,23 +4359,40 @@ async def _release_job(
     if message is not None:
         await _emit_job_event(released, JOB_SUSPENDED_REASON, message)
     if lease_id is not None:
-        await _cancel_job_lease(state, client, lease_id, "controller-revoked")
+        await _cancel_job_lease(state, client, lease_id, "controller-revoked", job=job)
     return True
 
 
 async def _cancel_job_lease(
-    state: ControllerState, client: ReservationClient, reservation_id: int, reason: str
+    state: ControllerState,
+    client: ReservationClient,
+    reservation_id: int,
+    reason: str,
+    *,
+    job: Optional[ManagedJob] = None,
 ) -> bool:
     """Cancel the on-demand lease a Job ran under, if that is what it is.
 
-    A booking is never touched (its window is its owner's).  A cancel that does
-    not land is parked in ``state.pending_job_lease_cancels`` and retried each
-    Job admission pass; the lease's natural expiry is the backstop.
+    A booking is never touched (its window is its owner's).  With *job*, the
+    lease must also be one the Job's record may name
+    (``ControllerState.job_record_check``): the reservation id comes from an
+    annotation the Job's owner can write, and must never get another user's
+    lease cancelled.  A cancel that does not land is parked in
+    ``state.pending_job_lease_cancels`` and retried each Job admission pass
+    (already checked, so retried without *job*); the lease's natural expiry is
+    the backstop.
     """
     async with state.reservation_lock:
         res = next((r for r in state.reservations if r.id == reservation_id), None)
         if res is None or res.status != "active" or res.kind != "on_demand":
             state.pending_job_lease_cancels.pop(reservation_id, None)
+            return False
+        mismatch = state.job_record_mismatch(job, res) if job is not None else None
+        if mismatch is not None:
+            log.warning("%s", kv(
+                event="job.record_invalid", ns=job.namespace, job=job.name,
+                rid=reservation_id, reason=mismatch,
+            ))
             return False
         log.info("%s", kv(
             event="lease.teardown", rid=reservation_id, class_=res.gpu_class.name,
@@ -4430,7 +4457,9 @@ async def _handle_job_event(
         state.remove_ondemand_candidate(uid)
         state.forget_pending_status(uid)
         if job.admitted_reservation_id is not None:
-            await _cancel_job_lease(state, client, job.admitted_reservation_id, "pod-terminated")
+            await _cancel_job_lease(
+                state, client, job.admitted_reservation_id, "pod-terminated", job=job,
+            )
     if job.admitted:
         state.remove_ondemand_candidate(uid)
         await _release_held_job_pods(state, config, job)
@@ -4464,7 +4493,9 @@ async def _forget_managed_job(
     state.forget_pending_status(job.uid)
     log.info("%s", kv(event="job.forgotten", ns=job.namespace, job=job.name, reason=reason))
     if reason == "deleted" and job.admitted_reservation_id is not None and not job.finished:
-        await _cancel_job_lease(state, client, job.admitted_reservation_id, "pod-terminated")
+        await _cancel_job_lease(
+            state, client, job.admitted_reservation_id, "pod-terminated", job=job,
+        )
     state.job_wakeup.set()
 
 
@@ -4671,7 +4702,7 @@ async def _note_fight(
         f"{JOB_ADMISSION_MODE_LABEL} label.{_support_phrase(config)}"
     ))
     if lease_id is not None:
-        await _cancel_job_lease(state, client, lease_id, "controller-revoked")
+        await _cancel_job_lease(state, client, lease_id, "controller-revoked", job=job)
     return True
 
 

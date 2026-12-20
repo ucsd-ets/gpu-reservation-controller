@@ -5,7 +5,7 @@
 #
 # A change here means the SAME file and the SAME manifest must land in the
 # sibling repo.  See docs/SHARED-ARTIFACTS.md.
-cd65c7807c46326211d1b1dae51a6c3f16ed4e5589d58a7635a744324ac7bea2  LOG-FIELDS.md
+cf4a8f386ded46ebaa716111d83e1c1bdfa1837f7615ba54436ab76466563fd0  LOG-FIELDS.md
 489a72f270b0a3acea133d2c429975b038e4a1f7d3d645bfe56b30013ffd001f  RESERVATION-API.md
 c10c1664a798986414bb6d767b1c0d4d63cf939d24e31e5e1b5def558745afaf  SCHEDULING.md
 66d486dc0470636d0924e0202530c29b6ab7ab089ebc1d638ef79eb386dabe35  log_fields.py
