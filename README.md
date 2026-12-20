@@ -647,7 +647,7 @@ All settings are supplied via environment variables.
 | `SINGLETON_LEASE_ENABLED` | no | `true` | Hold a `coordination.k8s.io` Lease so a **second** controller instance refuses to run (two would issue duplicate toleration patches). A duplicate-instance guard, not leader election: there is no waiting to take over. Startup aborts (non-zero exit, kubelet backs off and retries) if another live instance holds the lease; if the coordination API is unreachable — e.g. an upgrade whose ClusterRole predates the leases rule — the controller logs a warning and runs unguarded. Set to `false` to disable |
 | `JOB_ADMISSION_ENABLED` | no | `false` | Admit Kubernetes Jobs labelled `galends/admission-mode` as a whole: a suspended Job is unsuspended once one reservation covers every pod it runs at once — an on-demand lease in its name, one of its owner's bookings, or the booking it names — and its pods are then admitted under it. Needs the `batch/jobs` RBAC rule. See **Jobs admitted as a whole** |
 | `JOB_ADMISSION_INTERVAL` | no | `30` | Seconds between Job admission passes (also woken by Job events, reservation changes, GPUs coming free, and a waiting Job's booking opening) |
-| `JOB_START_TIMEOUT_SECONDS` | no | `600` | How long an admitted Job's pods may take to all be bound to nodes before it is suspended again and requeued; `0` = never |
+| `JOB_START_TIMEOUT_SECONDS` | no | `600` | How long an admitted Job's pods may take to all be bound to nodes before it is suspended again and requeued — and, once started, how long it may run short of a placed pod; `0` = never |
 | `K8S_TLS_STRICT_VERIFY` | no | `true` | OpenSSL strict X.509 verification on the connection to the Kubernetes API server. Python 3.13 enables these checks by default, and they require an Authority Key Identifier extension on the certificates the chain runs through — a cluster PKI built by older tooling may not carry one, and every API call then fails with `CERTIFICATE_VERIFY_FAILED ... Missing Authority Key Identifier` despite a correctly mounted service-account `ca.crt`. Regenerating the apiserver certificate with an AKID is the real fix; `false` is the escape hatch until then, and logs `k8s.tls_relaxed` at WARNING on every startup. **Not** `insecure-skip-tls-verify`: the chain is still verified against the mounted CA, validity dates still apply, and the hostname is still matched |
 | `POD_NAME` | no | *(hostname)* | This pod's name, from the downward API; used as the singleton Lease holder identity. Falls back to `HOSTNAME`, then the system hostname |
 | `POD_NAMESPACE` | no | *(service-account namespace)* | Namespace the singleton Lease is created in, from the downward API. Falls back to the in-cluster service-account namespace, then `default` |
@@ -1093,9 +1093,11 @@ spec:
 
 If its pods are not all placed on nodes within `JOB_START_TIMEOUT_SECONDS`, the
 Job is suspended again (its pods stopped together, which does not count against
-its `backoffLimit`) and requeued.  Preempting one of its pods, or losing the
-reservation it runs under, suspends the whole Job the same way.  Full reference:
-`docs/POD-ANNOTATIONS.md` §9.
+its `backoffLimit`) and requeued; the same applies, after it started, to running
+short of a pod for that long.  Preempting it, or losing the reservation it runs
+under, suspends the whole Job the same way.  To pause a Job, set
+`galends/admission-hold: "true"` on it (and remove it to resume) rather than
+flipping `suspend` yourself.  Full reference: `docs/POD-ANNOTATIONS.md` §9.
 
 ---
 

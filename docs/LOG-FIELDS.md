@@ -203,10 +203,11 @@ follow this grammar and are not expected to.
 `db.migrated` → `fresh`, `adopted_existing`, `upgraded` ·
 `reservation.cancelled` → `no-show`, `controller-revoked`, `pod-terminated`,
 `superseded` · `overstay.recorded` → `pod-terminated`, `preempted`, `deleted` ·
-`job.suspended` → `not_admitted`, `start_timeout`, `suspended_by_owner`,
-`preempted`, `reservation_lost` · `job.held` → `no_gang_fit`, `never_fits` ·
-`job.pod_held` → `job_not_admitted`, `reservation_gone` · `job.ignored` →
-`managed_by`, `kueue` ·
+`job.suspended` → `not_admitted`, `start_timeout`, `recovery_timeout`,
+`held`, `suspended_outside`, `preempted`, `reservation_lost` · `job.held` →
+`no_gang_fit`, `never_fits` · `job.pod_held` → `job_not_admitted`,
+`reservation_gone` · `job.ignored` → `managed_by`, `kueue`, `owned` ·
+`job.forgotten` → `deleted`, `unlabelled` ·
 `k8s.event` → `RuntimeGuaranteed`, `Preempted`, `ReservationCancelled`,
 `ReservationReassigned`, `OverstayRelinked`, `ReservationRelinked`.
 

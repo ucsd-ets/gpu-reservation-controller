@@ -1261,8 +1261,16 @@ GPU), and the class is the template's `gpu-class` label.  On the Job itself
 
 Do **not** unsuspend the Job yourself: the label hands that decision to the
 controller, and a Job it finds running without having admitted it is suspended
-again.  To run a Job without the controller, leave the label off.  A Job managed
-by another controller (`spec.managedBy`, or Kueue's queue label) is left alone.
+again.  To run a Job without the controller, leave the label off.  A Job another
+controller sets `suspend` on — `spec.managedBy`, Kueue's queue label, or an
+owning object such as a JobSet (a CronJob is fine) — is left alone, and told so
+(`JobIgnored`).
+
+**To pause a Job**, set `galends/admission-hold: "true"` on it: it is not
+admitted while that is there, and is suspended if it is running.  Remove the
+annotation to have it admitted again.  Suspending an admitted Job yourself has
+the same effect — the controller puts it on that hold rather than restarting it —
+but unsuspending it does not resume it; removing the annotation does.
 
 ### 9.2 What the controller writes on the Job
 
@@ -1272,6 +1280,7 @@ by another controller (`spec.managedBy`, or Kueue's queue label) is left alone.
 | `galends/admitted-at` | admitted | when it was unsuspended (UTC) |
 | `galends/admission-attempt` | admitted | how many times it has been admitted and then suspended again |
 | `galends/started-at` | every pod bound | when the last of its pods was placed on a node (UTC) |
+| `galends/admission-hold` | suspended by something else, or a conflict | `"true"` when something other than the controller suspended it once admitted (it waits on hold rather than restarting); `conflict` when something kept changing its `suspend` against the controller, which then leaves it alone.  Remove it either way to hand the Job back |
 
 The pods themselves get the same annotations as any admitted pod (§2).
 
@@ -1295,6 +1304,9 @@ pod's (§5): a changed status at once, an unchanged one every
 | `NoMatchingNode` | Warning | Its node selector or affinity allows none of the class's nodes. |
 | `JobNotAdmissible` | Warning | Something on the Job is missing or invalid; the message says what. |
 | `JobSuspended` | Warning | Suspended again — see 9.4. |
+| `JobHeld` | Normal | On hold (`galends/admission-hold`), so not admitted. |
+| `JobIgnored` | Normal | Another controller sets its `suspend`, so this one leaves it alone. |
+| `JobAdmissionConflict` | Warning | Something kept changing its `suspend` against the controller, which has stopped managing it until the hold is removed. |
 | on-demand Events (§5.1–5.3) | | `OnDemandLeaseDenied`, `WaitingForCapacity`, `OnDemandAdmissionPaused`, `UnknownGpuClass`, `OnDemandLeaseRejected`, about the Job's one lease. |
 
 ### 9.4 When a Job is suspended again
@@ -1312,4 +1324,8 @@ and the Job then waits to be admitted again from scratch — so checkpoint (§6)
 - **It lost its reservation** mid-window (cancelled, or reassigned to someone
   else) and no other booking of yours could take the whole Job.  Extending the
   booking moves the Job onto the new one instead, without stopping it.
+- **It ran short of a pod after starting**: one stopped and its replacement
+  could not be placed for `JOB_START_TIMEOUT_SECONDS` — the reservation it ran
+  under had ended, or its GPUs were taken.
+- **It was put on hold** (see 9.1).
 - **It was started without being admitted** (see 9.1).

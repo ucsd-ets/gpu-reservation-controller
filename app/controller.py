@@ -19,7 +19,7 @@ import asyncio
 import logging
 import math
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Collection, Iterable, Literal, NamedTuple, Optional, Protocol
 
@@ -813,10 +813,23 @@ class ManagedJob:
     placement: Optional[NodeMatcher] = None  # the template's node selector / affinity
     problems: tuple[str, ...] = ()
     annotations: Optional[dict[str, str]] = None  # galends/* annotations, for the app
+    # galends/admission-hold: "true" (paused: never unsuspended, suspended if
+    # running), "conflict" (hands off entirely), or None.
+    hold: Optional[str] = None
+    completions: Optional[int] = None   # spec.completions (None: a work queue)
+    succeeded: int = 0                  # status.succeeded
+    resource_version: Optional[str] = None  # what a conditional patch is made against
     # In memory only.  When the Job is next considered; a pending reservation-
-    # mode Job's chosen booking, which it vouches for against no-show.
+    # mode Job's chosen booking, which it vouches for against no-show; when the
+    # controller first saw it (so a LIST taken before then cannot be read as
+    # its deletion); since when a started Job has had fewer pods placed than
+    # it runs (the recovery timeout); and when something other than the
+    # controller changed its suspend against it (the conflict give-up).
     next_attempt_at: Optional[datetime] = None
     target_reservation_id: Optional[int] = None
+    seen_at: Optional[datetime] = None
+    degraded_since: Optional[datetime] = None
+    fights: list[datetime] = field(default_factory=list)
 
     @property
     def total_gpus(self) -> int:
@@ -2283,6 +2296,11 @@ class ControllerState:
                 return previous
             job.next_attempt_at = previous.next_attempt_at
             job.target_reservation_id = previous.target_reservation_id
+            job.seen_at = previous.seen_at
+            job.degraded_since = previous.degraded_since
+            job.fights = previous.fights
+        elif job.seen_at is None:
+            job.seen_at = datetime.now(timezone.utc)
         self.jobs[job.uid] = job
         return previous
 
@@ -2293,10 +2311,22 @@ class ControllerState:
             del self.held_job_pods[uid]
         return job
 
+    def managed_job(self, job_uid: Optional[str]) -> Optional[ManagedJob]:
+        """The Job *job_uid* if the controller manages its pods, else ``None``.
+
+        A Job on a ``conflict`` hold is known but hands off: whatever else sets
+        its ``suspend`` runs it, so its pods are ordinary pods -- routed, leased
+        and torn down one by one -- rather than held for a Job admission that
+        will not come.
+        """
+        job = self.jobs.get(job_uid) if job_uid else None
+        if job is None or job.hold == "conflict":
+            return None
+        return job
+
     def job_of_pod(self, pod_uid: str) -> Optional[ManagedJob]:
         """The managed Job an admitted pod belongs to, or ``None``."""
-        job_uid = self.pod_jobs.get(pod_uid)
-        return self.jobs.get(job_uid) if job_uid is not None else None
+        return self.managed_job(self.pod_jobs.get(pod_uid))
 
     def job_gpus_on(self, job_uid: str, reservation_id: int) -> int:
         """GPUs the Job's admitted pods occupy on *reservation_id*."""
@@ -2454,23 +2484,41 @@ class ControllerState:
         A Job's pods are measured in whole pod slots, and a claim costs a slot
         count that depends on its own size (``gang_slots_lost_to_claims``), so
         the sum alone is not enough.
+
+        An admitted Job's pods that do not exist yet -- between unsuspending it
+        and the Job controller creating them, or while one is being replaced
+        -- are claims too, one per missing pod, against the nodes the Job's
+        template allows.  Otherwise two Jobs could be unsuspended onto the same
+        opening in one pass, neither having a pod for the other to see.
         """
         class_nodes = self.node_free_by_node_class.get(gpu_class)
+
+        def overlaps(placement: Optional[NodeMatcher]) -> bool:
+            theirs = placement_nodes(placement, class_nodes, self.node_labels)
+            if theirs is not None and allowed is not None:
+                return bool(theirs & allowed)
+            if theirs is not None:
+                return bool(theirs)
+            if allowed is not None:
+                return bool(allowed)
+            return True
+
         sizes: list[int] = []
+        present: dict[str, int] = {}
         for uid, p in self.gpu_pods.items():
+            job_uid = self.pod_jobs.get(uid)
+            if job_uid is not None:
+                present[job_uid] = present.get(job_uid, 0) + 1
             if uid == exclude_uid or p.node_name is not None or p.gpu_class != gpu_class:
                 continue
-            theirs = placement_nodes(p.placement, class_nodes, self.node_labels)
-            if theirs is not None and allowed is not None:
-                overlaps = bool(theirs & allowed)
-            elif theirs is not None:
-                overlaps = bool(theirs)
-            elif allowed is not None:
-                overlaps = bool(allowed)
-            else:
-                overlaps = True
-            if overlaps:
+            if overlaps(p.placement):
                 sizes.append(p.gpu_count)
+        for job in self.jobs.values():
+            if not job.admitted or job.gpu_class_label != gpu_class or job.uid == exclude_uid:
+                continue
+            missing = job.pod_target - present.get(job.uid, 0)
+            if missing > 0 and job.gpus_per_pod > 0 and overlaps(job.placement):
+                sizes.extend([job.gpus_per_pod] * missing)
         return sizes
 
     def peak_committed_gpus(
@@ -3145,6 +3193,35 @@ class ControllerState:
             assignments.append((p, res))
             extra_used[res.id] = extra_used.get(res.id, 0) + p.gpu_count
         return assignments
+
+    def collapse_job_candidates(
+        self, need: "BoundaryPreemptionNeed"
+    ) -> "BoundaryPreemptionNeed":
+        """*need* with each managed Job's candidate pods folded into one.
+
+        A Job is preempted as a whole (its pods are suspended together), so it
+        is offered as one candidate holding all its eligible pods' GPUs -- uid
+        the Job's, name the Job's -- and selection weighs what stopping it
+        really frees.  Offered pod by pod, a 1-GPU shortfall could pick one of
+        its pods and stop all eight.  Pure.
+        """
+        by_class: dict[str, list[PodRuntimeView]] = {}
+        for gpu_class, candidates in need.candidates_by_class.items():
+            kept: list[PodRuntimeView] = []
+            groups: dict[str, list[PodRuntimeView]] = {}
+            for p in candidates:
+                job = self.job_of_pod(p.uid)
+                if job is None:
+                    kept.append(p)
+                else:
+                    groups.setdefault(job.uid, []).append(p)
+            for job_uid, members in groups.items():
+                kept.append(replace(
+                    members[0], uid=job_uid, name=self.jobs[job_uid].name,
+                    gpu_count=sum(m.gpu_count for m in members),
+                ))
+            by_class[gpu_class] = kept
+        return replace(need, candidates_by_class=by_class)
 
     def plan_job_adoptions(
         self,

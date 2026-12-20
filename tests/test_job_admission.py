@@ -190,38 +190,66 @@ def _view(uid, *, reservation_id, gpus=2, node="n1", warning_at=None):
     )
 
 
-class _JobApi:
-    """The Job API calls main makes, against one in-memory Job."""
+class _Conflict(Exception):
+    """What the API server answers a write made against a stale version."""
 
-    def __init__(self, job, *, fail=False):
+    status = 409
+
+
+class _JobApi:
+    """The Job API calls main makes, against one in-memory Job.
+
+    Writes are conditional on ``resource_version`` as the API server's are:
+    *conflicts* stale writes are refused first (409), each bumping the
+    version as if something else had written the Job meanwhile.
+    """
+
+    def __init__(self, job, *, fail=False, conflicts=0):
         self.job = job
         self.fail = fail
+        self.conflicts = conflicts
         self.patches: list[tuple[bool, dict]] = []
         self.stamps: list[dict] = []
+        self.versions: list = []
+        job.metadata.resource_version = "1"
 
-    async def patch(self, name, namespace, *, suspend, annotations):
+    def _check(self, resource_version):
+        self.versions.append(resource_version)
+        if self.conflicts:
+            self.conflicts -= 1
+            self.job.metadata.resource_version = str(int(self.job.metadata.resource_version) + 1)
+            raise _Conflict()
+        if resource_version not in (None, self.job.metadata.resource_version):
+            raise _Conflict()
+
+    def _apply(self, annotations):
+        for key, value in annotations.items():
+            if value is None:
+                self.job.metadata.annotations.pop(key, None)
+            else:
+                self.job.metadata.annotations[key] = value
+        self.job.metadata.resource_version = str(int(self.job.metadata.resource_version) + 1)
+
+    async def patch(self, name, namespace, *, suspend, annotations, resource_version=None):
         if self.fail:
             raise RuntimeError("apiserver unavailable")
+        self._check(resource_version)
         self.patches.append((suspend, dict(annotations)))
         if self.job.spec.suspend != suspend:
             self.job.metadata.generation += 1
         self.job.spec.suspend = suspend
         if not suspend and self.job.status.start_time is None:
             self.job.status.start_time = NOW
-        for key, value in annotations.items():
-            if value is None:
-                self.job.metadata.annotations.pop(key, None)
-            else:
-                self.job.metadata.annotations[key] = value
+        self._apply(annotations)
         return self.job
 
-    async def annotate(self, name, namespace, annotations):
+    async def annotate(self, name, namespace, annotations, resource_version=None):
+        self._check(resource_version)
         self.stamps.append(dict(annotations))
-        for key, value in annotations.items():
-            if value is None:
-                self.job.metadata.annotations.pop(key, None)
-            else:
-                self.job.metadata.annotations[key] = value
+        self._apply(annotations)
+        return self.job
+
+    async def read(self, name, namespace):
         return self.job
 
 
@@ -232,6 +260,8 @@ def _wire(monkeypatch, m, api: _JobApi | None = None, *, pods=None):
     if api is not None:
         monkeypatch.setattr(m, "patch_job_admission", api.patch)
         monkeypatch.setattr(m, "annotate_job", api.annotate)
+        monkeypatch.setattr(m, "read_job", api.read)
+    monkeypatch.setattr(m, "is_conflict", lambda exc: getattr(exc, "status", None) == 409)
 
     async def emit(uid, name, namespace, message, **kwargs):
         record.events.append((kwargs.get("reason"), kwargs.get("involved_kind", "Pod"), message))
@@ -938,17 +968,19 @@ class TestOnDemandJob:
         # that Job still runs, under the lease its pods hold.
         m = _main(monkeypatch)
         _wire(monkeypatch, m)
-
-        async def job_is_gone(name, namespace, uid):
-            return gone
-
-        monkeypatch.setattr(m, "job_is_gone", job_is_gone)
         config = _config()
         state = _state(_lease(45, gpus=6))
         obj = _job_obj(mode="on-demand", suspend=False, annotations={
             "galends/booking-reference": "res-45",
         })
         _install(state, m, obj, config)
+        unlabelled = _job_obj(mode="on-demand", suspend=False)
+        unlabelled.metadata.labels = {}
+
+        async def lookup_job(name, namespace, uid):
+            return ("gone", None) if gone else ("present", unlabelled)
+
+        monkeypatch.setattr(m, "lookup_job", lookup_job)
         client = _Client()
 
         asyncio.run(m._handle_job_event(state, client, config, "DELETED", obj))
@@ -1066,3 +1098,336 @@ class TestQueueAndInterlock:
         snapshot = [info("p1", node="n1"), info("p2", node=None, phase="Pending", scheduled_false=True)]
         m._refresh_node_feasibility(state, config, snapshot, NOW, None, {}, NOW)
         assert GPU_CLASS_LABEL not in state.stuck_holder_gpu_classes
+
+
+# ---------------------------------------------------------------------------
+# What the Kueue comparison found (fixes)
+# ---------------------------------------------------------------------------
+
+
+class TestReconcileMissedDeletes:
+    def _known(self, m, state, config, *, seen_minutes_ago=10):
+        obj = _job_obj(mode="on-demand", suspend=False, annotations={
+            "galends/minimum-runtime-seconds": "600", "galends/usage-group": GROUP_NAME,
+            "galends/booking-reference": "res-50",
+        })
+        job = _install(state, m, obj, config)
+        job.seen_at = NOW - timedelta(minutes=seen_minutes_ago)
+        return obj
+
+    def test_a_job_deleted_during_a_watch_gap_is_forgotten(self, monkeypatch):
+        m = _main(monkeypatch)
+        _wire(monkeypatch, m)
+        config = _config()
+        state = _state(_lease(50, gpus=4))
+        self._known(m, state, config)
+
+        async def nothing_listed():
+            return []
+
+        async def gone(name, namespace, uid):
+            return "gone", None
+
+        monkeypatch.setattr(m, "list_admission_jobs", nothing_listed)
+        monkeypatch.setattr(m, "lookup_job", gone)
+        client = _Client()
+        asyncio.run(m._reconcile_jobs(state, client, config))
+
+        assert "job-1" not in state.jobs
+        assert client.cancels == [(50, "pod-terminated")]
+
+    def test_a_job_seen_after_the_list_went_out_is_not_touched(self, monkeypatch):
+        m = _main(monkeypatch)
+        _wire(monkeypatch, m)
+        config = _config()
+        state = _state(_lease(50, gpus=4))
+        obj = self._known(m, state, config)
+        state.jobs["job-1"].seen_at = NOW + timedelta(minutes=5)
+
+        async def nothing_listed():
+            return []
+
+        monkeypatch.setattr(m, "list_admission_jobs", nothing_listed)
+        asyncio.run(m._reconcile_jobs(state, _Client(), config))
+        assert "job-1" in state.jobs
+        del obj
+
+    def test_a_job_still_labelled_is_kept(self, monkeypatch):
+        m = _main(monkeypatch)
+        _wire(monkeypatch, m)
+        config = _config()
+        state = _state(_lease(50, gpus=4))
+        obj = self._known(m, state, config)
+
+        async def nothing_listed():
+            return []
+
+        async def present(name, namespace, uid):
+            return "present", obj
+
+        monkeypatch.setattr(m, "list_admission_jobs", nothing_listed)
+        monkeypatch.setattr(m, "lookup_job", present)
+        client = _Client()
+        asyncio.run(m._reconcile_jobs(state, client, config))
+        assert "job-1" in state.jobs and client.cancels == []
+
+
+class TestJobNodeClaims:
+    def test_an_admitted_jobs_missing_pods_are_claims(self):
+        state = _state()
+        state.install_node_inventory({GPU_CLASS_LABEL: {"a": 4}}, {})
+        state.jobs["job-1"] = _managed(pods=2, gpus=2, admitted=1, suspended=False)
+        assert sorted(state.node_claim_sizes(GPU_CLASS_LABEL, None)) == [2, 2]
+        # One pod admitted and unbound: one real claim, one virtual.
+        state.gpu_pods["p1"] = GpuPod(USERNAME, "train-p1", GPU_CLASS_LABEL, 2)
+        state.pod_jobs["p1"] = "job-1"
+        assert sorted(state.node_claim_sizes(GPU_CLASS_LABEL, None)) == [2, 2]
+
+    def test_two_jobs_are_not_unsuspended_onto_one_opening(self, monkeypatch):
+        m = _main(monkeypatch)
+        state = _state()
+        # Room for exactly one Job of 2 pods x 2 GPUs.
+        state.install_node_inventory({GPU_CLASS_LABEL: {"a": 2, "b": 2}}, {})
+        state.jobs["job-1"] = _managed("job-1", pods=2, gpus=2, admitted=1, suspended=False)
+        second = _managed("job-2", pods=2, gpus=2)
+        fit = m._job_gang_fit(state, second)
+        assert fit is not None and not fit.fits_now and fit.ever_fits
+
+
+class TestOneCandidatePerJob:
+    def test_a_jobs_pods_are_offered_as_one_candidate(self):
+        from app.controller import BoundaryPreemptionNeed
+
+        state = _state()
+        state.jobs["job-1"] = _managed(admitted=9, suspended=False)
+        state.pod_jobs = {"p1": "job-1", "p2": "job-1"}
+        need = BoundaryPreemptionNeed(
+            boundary=NOW, phase="A", demand_by_class={GPU_CLASS_LABEL: 1},
+            free_by_class={GPU_CLASS_LABEL: 0}, kills_needed_by_class={GPU_CLASS_LABEL: 1},
+            candidates_by_class={GPU_CLASS_LABEL: [
+                _view("p1", reservation_id=9), _view("p2", reservation_id=9),
+                _view("solo", reservation_id=8, gpus=1),
+            ]},
+        )
+        collapsed = state.collapse_job_candidates(need).candidates_by_class[GPU_CLASS_LABEL]
+        assert sorted((c.uid, c.gpu_count) for c in collapsed) == [("job-1", 4), ("solo", 1)]
+
+    def test_the_jobs_candidate_stops_all_its_pods(self, monkeypatch):
+        m = _main(monkeypatch)
+        state = _state()
+        state.jobs["job-1"] = _managed(admitted=9, suspended=False)
+        state.pod_jobs = {"p1": "job-1", "p2": "job-1"}
+        pods = [_view("p1", reservation_id=9), _view("p2", reservation_id=9)]
+        candidate = _view("job-1", reservation_id=9, gpus=4)
+        assert {v.uid for v in m._gang_of(state, pods, candidate)} == {"p1", "p2"}
+
+
+class TestRecoveryTimeout:
+    def _started(self, m, monkeypatch, *, completions=2, succeeded=0):
+        obj = _job_obj(suspend=False, completions=completions, succeeded=succeeded,
+                       start_time=NOW - timedelta(hours=1), annotations={
+            "galends/minimum-runtime-seconds": "7200",
+            "galends/booking-reference": "res-9",
+            "galends/started-at": "2026-01-01T00:00:00Z",
+        })
+        api = _JobApi(obj)
+        rec = _wire(monkeypatch, m, api)
+        return obj, api, rec
+
+    def _one_bound(self, state):
+        state.gpu_pods = {"p1": GpuPod(USERNAME, "train-p1", GPU_CLASS_LABEL, 2, node_name="n1")}
+        state.pod_jobs = {"p1": "job-1"}
+
+    def test_a_started_job_short_of_a_pod_too_long_is_suspended(self, monkeypatch):
+        m = _main(monkeypatch)
+        obj, api, rec = self._started(m, monkeypatch)
+        config = _config(job_start_timeout_seconds=600)
+        state = _state(_booking(9))
+        _install(state, m, obj, config)
+        self._one_bound(state)
+
+        asyncio.run(m._run_job_admission(state, _Client(), config))
+        assert api.patches == []
+        assert state.jobs["job-1"].degraded_since is not None
+
+        state.jobs["job-1"].degraded_since = NOW - timedelta(minutes=11)
+        asyncio.run(m._run_job_admission(state, _Client(), config))
+        assert api.patches and api.patches[-1][0] is True
+        assert "could not be started" in rec.events[-1][2]
+
+    def test_a_work_queue_job_draining_is_not_short(self, monkeypatch):
+        m = _main(monkeypatch)
+        obj, api, _rec = self._started(m, monkeypatch, completions=None, succeeded=1)
+        config = _config(job_start_timeout_seconds=600)
+        state = _state(_booking(9))
+        _install(state, m, obj, config)
+        self._one_bound(state)
+        state.jobs["job-1"].degraded_since = NOW - timedelta(hours=1)
+
+        asyncio.run(m._run_job_admission(state, _Client(), config))
+        assert api.patches == []
+        assert state.jobs["job-1"].degraded_since is None
+
+
+class TestHoldAndConflict:
+    def test_a_job_controlled_by_another_object_is_left_alone(self):
+        owned = _job_obj()
+        owned.metadata.owner_references = [SimpleNamespace(kind="JobSet", name="js", controller=True)]
+        assert k8s_client.job_managed_elsewhere(owned) == "owned"
+        by_cron = _job_obj()
+        by_cron.metadata.owner_references = [SimpleNamespace(kind="CronJob", name="c", controller=True)]
+        assert k8s_client.job_managed_elsewhere(by_cron) is None
+
+    def test_an_ignored_job_is_told_once(self, monkeypatch):
+        m = _main(monkeypatch)
+        rec = _wire(monkeypatch, m)
+        config = _config()
+        state = _state()
+        owned = _job_obj()
+        owned.metadata.owner_references = [SimpleNamespace(kind="JobSet", name="js", controller=True)]
+        asyncio.run(m._handle_job_event(state, _Client(), config, "ADDED", owned))
+        asyncio.run(m._handle_job_event(state, _Client(), config, "MODIFIED", owned))
+        assert [e[0] for e in rec.events] == ["JobIgnored"]
+        assert "JobSet js" in rec.events[0][2]
+
+    def test_a_held_job_is_not_admitted(self, monkeypatch):
+        m = _main(monkeypatch)
+        obj = _job_obj(annotations={
+            "galends/minimum-runtime-seconds": "3600", "galends/admission-hold": "true",
+        })
+        api = _JobApi(obj)
+        rec = _wire(monkeypatch, m, api)
+        config = _config()
+        state = _state(_booking(1, gpus=4))
+        _install(state, m, obj, config)
+
+        asyncio.run(m._run_job_admission(state, _Client(), config))
+
+        assert api.patches == []
+        assert rec.events[0][0] == "JobHeld"
+
+    def test_holding_a_running_job_suspends_it(self, monkeypatch):
+        m = _main(monkeypatch)
+        obj = _job_obj(suspend=False, annotations={
+            "galends/minimum-runtime-seconds": "3600", "galends/booking-reference": "res-1",
+            "galends/admission-hold": "true",
+        })
+        api = _JobApi(obj)
+        _wire(monkeypatch, m, api)
+        config = _config()
+        state = _state(_booking(1, gpus=4))
+        _install(state, m, obj, config)
+
+        asyncio.run(m._run_job_admission(state, _Client(), config))
+
+        assert api.patches[-1][0] is True
+        assert state.jobs["job-1"].admitted_reservation_id is None
+
+    def test_a_job_suspended_by_something_else_is_held_not_restarted(self, monkeypatch):
+        m = _main(monkeypatch)
+        obj = _job_obj(mode="on-demand", suspend=True, annotations={
+            "galends/minimum-runtime-seconds": "3600", "galends/usage-group": GROUP_NAME,
+            "galends/booking-reference": "res-60",
+        })
+        api = _JobApi(obj)
+        _wire(monkeypatch, m, api)
+        config = _config()
+        state = _state(_lease(60, gpus=4))
+        _install(state, m, obj, config)
+        client = _Client()
+
+        asyncio.run(m._run_job_admission(state, client, config))
+
+        suspend, annotations = api.patches[-1]
+        assert suspend is True
+        assert annotations["galends/admission-hold"] == "true"
+        assert client.cancels == [(60, "controller-revoked")]
+        # And the next pass leaves it suspended.
+        asyncio.run(m._run_job_admission(state, client, config))
+        assert len(api.patches) == 1
+
+    def test_the_controller_gives_up_on_a_job_something_keeps_starting(self, monkeypatch):
+        m = _main(monkeypatch)
+        obj = _job_obj(suspend=False, annotations={"galends/minimum-runtime-seconds": "60"})
+        api = _JobApi(obj)
+        rec = _wire(monkeypatch, m, api)
+        config = _config()
+        state = _state()
+        _install(state, m, obj, config)
+        for _ in range(3):
+            obj.spec.suspend = False   # whatever it is starts it again
+            obj.metadata.generation += 1
+            state.upsert_job(m._job_view(obj, config))
+            asyncio.run(m._run_job_admission(state, _Client(), config))
+
+        assert state.jobs["job-1"].hold == "conflict"
+        assert rec.events[-1][0] == "JobAdmissionConflict"
+        patches = len(api.patches) + len(api.stamps)
+        # Hands off from now on, whatever its suspend says.
+        obj.spec.suspend = False
+        obj.metadata.generation += 1
+        state.upsert_job(m._job_view(obj, config))
+        asyncio.run(m._run_job_admission(state, _Client(), config))
+        assert len(api.patches) + len(api.stamps) == patches
+
+
+class TestConditionalPatches:
+    def test_each_write_carries_the_version_it_was_decided_on(self, monkeypatch):
+        m = _main(monkeypatch)
+        obj = _job_obj(annotations={"galends/minimum-runtime-seconds": "3600"})
+        api = _JobApi(obj)
+        _wire(monkeypatch, m, api)
+        config = _config()
+        state = _state(_booking(1, gpus=4))
+        _install(state, m, obj, config)
+
+        asyncio.run(m._run_job_admission(state, _Client(), config))
+
+        assert api.versions == ["1"]
+
+    def test_a_stale_write_is_retried_once_against_a_fresh_read(self, monkeypatch):
+        m = _main(monkeypatch)
+        obj = _job_obj(annotations={"galends/minimum-runtime-seconds": "3600"})
+        api = _JobApi(obj, conflicts=1)
+        _wire(monkeypatch, m, api)
+        config = _config()
+        state = _state(_booking(1, gpus=4))
+        _install(state, m, obj, config)
+
+        asyncio.run(m._run_job_admission(state, _Client(), config))
+
+        assert api.versions == ["1", "2"]
+        assert state.jobs["job-1"].admitted
+
+    def test_a_decision_the_fresh_read_overturns_is_dropped(self, monkeypatch):
+        m = _main(monkeypatch)
+        obj = _job_obj(annotations={"galends/minimum-runtime-seconds": "3600"})
+        api = _JobApi(obj, conflicts=1)
+        _wire(monkeypatch, m, api)
+        config = _config()
+        state = _state(_booking(1, gpus=4))
+        job = _install(state, m, obj, config)
+        # Meanwhile its owner put it on hold.
+        obj.metadata.annotations["galends/admission-hold"] = "true"
+
+        admitted = asyncio.run(m._admit_job(state, config, job, state.reservations[0], NOW))
+
+        assert admitted is False
+        assert api.patches == []
+
+
+class TestHandsOff:
+    def test_a_conflict_held_jobs_pods_are_ordinary_pods(self, monkeypatch):
+        m = _main(monkeypatch)
+        _wire(monkeypatch, m)
+        config = _config()
+        state = _state(_lease(70, gpus=2))
+        obj = _job_obj(suspend=False, annotations={"galends/admission-hold": "conflict"})
+        _install(state, m, obj, config)
+        pod = _pod("p1", annotations={"galends/booking-reference": "res-70"})
+        # Not held for a Job admission that will not come ...
+        assert asyncio.run(m._owner_job(state, config, pod)) is None
+        # ... and its own per-pod lease is torn down with it, as for any pod.
+        client = _Client()
+        asyncio.run(m._teardown_ondemand_lease(state, client, pod))
+        assert client.cancels == [(70, "pod-terminated")]

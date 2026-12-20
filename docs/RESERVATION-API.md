@@ -901,7 +901,7 @@ that prioritisation policy lives in the app rather than the controller.
 | `needed_by_class` | GPUs still to reclaim, keyed by the GPU-class **label value** (e.g. `"h100"`) |
 | `candidates[].pod_uid` | Opaque pod identifier; echoed back verbatim in the response |
 | `candidates[].gpu_class` | GPU-class label value the candidate belongs to |
-| `candidates[].gpu_count` | GPUs the candidate holds (used for greedy coverage) |
+| `candidates[].gpu_count` | GPUs the candidate holds (used for greedy coverage). A whole Kubernetes Job the controller admits as a unit is offered as **one** candidate — `pod_uid` its Job's UID, `pod_name` its name, `gpu_count` all its eligible pods' GPUs — since choosing it stops every pod of the Job |
 | `candidates[].reservation_id` | The candidate's booking-reference — the app's handle to the reservation (owner/group/kind) for prioritisation |
 
 Per class, the app orders that class's candidates by its selection policy and

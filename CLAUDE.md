@@ -2093,14 +2093,25 @@ own annotations carry what the spec cannot: `galends/minimum-runtime-seconds`
 `reservation-id` the booking, `galends/reservation-id` (`42` or `res-42`).
 `main._job_view` digests a Job into `controller.ManagedJob` and lists what stops
 it being admitted as written (`problems`, told as `JobNotAdmissible`).  A Job
-whose `spec.managedBy` names another controller, or that carries Kueue's
-`kueue.x-k8s.io/queue-name`, is left alone (`job.ignored`): two controllers
-flipping `suspend` would fight.
+whose `spec.managedBy` names another controller, that carries Kueue's
+`kueue.x-k8s.io/queue-name`, or that another object controls (a JobSet, an
+MPIJob — any controller `ownerReference` but a CronJob's) is left alone
+(`job.ignored`, and a `JobIgnored` Event once): two controllers flipping
+`suspend` would fight.
 
 **State.**  `ControllerState.jobs` (uid → `ManagedJob`), kept by the Job watch
 (`job_watch_loop`), seeded by one LIST at startup **before** the pod watch
-replays every pod (`_seed_jobs`), and refreshed from the Job each of the
-controller's own patches returns.  `upsert_job` ignores a report of an older
+replays every pod (`_seed_jobs`), refreshed from the Job each of the
+controller's own patches returns, and reconciled against a fresh LIST every queue
+tick (`_reconcile_jobs`).  The reconcile is what catches a Job deleted or
+unlabelled during a watch gap — a re-LIST replays only the Jobs that still
+exist — which would otherwise keep its budget claim, its no-show vouching and
+its lease forever; a Job missing from the LIST is forgotten only once a read
+confirms it gone or unlabelled (`_forget_managed_job`, shared with the watch's
+DELETED), and only if it was seen before the LIST went out.  Every write to a
+Job is **conditional** on the `resourceVersion` the decision was made on
+(`_patch_job`): a 409 re-reads the Job and writes once more only if the
+decision still stands (`job.patch_conflict`).  `upsert_job` ignores a report of an older
 `metadata.generation`, so a watch event in flight from before the admission patch
 cannot undo it.  The Job's **own annotations are its record**, written in the
 same patch that changes `spec.suspend`: `galends/booking-reference` (what it runs
@@ -2141,7 +2152,12 @@ chosen):
 Every mode then asks **guard 5 for the whole Job** (`_job_gang_fit`): each pod's
 GPUs land on one node, so a node with `f` free holds `⌊f/g⌋` of its pods, and it
 fits when those slots over the nodes its template's placement allows, net of
-claims (`gang_slots_lost_to_claims`, conservative), cover every pod.  A Job no
+claims (`gang_slots_lost_to_claims`, conservative), cover every pod.  An
+admitted Job's pods that do not exist yet are claims too
+(`ControllerState.node_claim_sizes` adds one per missing pod, against the nodes
+its template allows), or two Jobs could be unsuspended onto one opening in a
+single pass, neither having a pod for the other to see — and ordinary pods'
+guard 5 sees them the same way.  A Job no
 idle capacity could hold is told `JobDoesNotFit`; one merely waiting,
 `WaitingForNode`; one whose placement allows no node of its class,
 `NoMatchingNode`.  For a booking this is the **only** physical check — the
@@ -2183,9 +2199,28 @@ freed.
   its pods later finishing or being replaced, never trips it.
 - A labelled Job **running without admission** (created unsuspended, or
   unsuspended by its owner) is suspended again (`_enforce_job_suspension`,
-  `JobSuspended`): the label hands the decision to the controller.  An admitted
-  Job its owner suspends has its record cleared and its lease given back, with no
-  Event (their own doing).
+  `JobSuspended`): the label hands the decision to the controller.
+- **Hold** (`galends/admission-hold`): `"true"` pauses a Job — never
+  unsuspended, suspended if running (`JobHeld` while it waits) — until the
+  annotation is removed; it is how an owner pauses a Job.  An admitted Job that
+  something **else** suspends (its owner directly, another controller) is put on
+  that hold rather than restarted (`_hold_suspended_job`), so whatever stopped it
+  is not undone — and is not looped with.  Each outside change to a Job's
+  `suspend` (a start without admission, a suspend once admitted) counts; at
+  `_JOB_FIGHT_LIMIT` (3) within an hour the controller gives up
+  (`_note_fight`): it writes `galends/admission-hold: conflict`, clears the record,
+  gives back the lease, tells the owner (`JobAdmissionConflict`), and leaves the
+  Job entirely alone until the hold is removed — its pods are then ordinary pods,
+  routed, leased and torn down one by one (`ControllerState.managed_job`).  That is what stops a loop with
+  Kueue under `manageJobsWithoutQueueName`, or any other controller writing the
+  same field.
+- **Recovery timeout**: once started, a Job with fewer pods placed than it runs
+  — one stopped and its replacement is not placed, because the reservation it ran
+  under has ended or its GPUs were taken — is suspended and requeued after the
+  same `JOB_START_TIMEOUT_SECONDS` (`job.degraded`, then `job.suspended
+  reason=recovery_timeout`), rather than hanging with its other pods idle.  A
+  work-queue Job (no completions) draining after its first success is not
+  short of anything.
 - **Finished or deleted** (`_handle_job_event`) gives back its on-demand lease
   (`pod-terminated`).  A Job's lease covers all its pods, so per-pod lease teardown
   skips its pods: one finishing, or being replaced after a failure, never cancels
@@ -2200,12 +2235,15 @@ freed.
 - **Guard 3** excuses a Job pod stuck Pending while another pod of the same Job
   is bound (`interlock.holder_excluded reason=partial_gang`): a partial start is
   the start timeout's to resolve, not a reason to pause the class.
-- **Preemption** (`_preempt_job`): a victim — boundary or headroom — that is a
-  Job's pod takes the whole Job with it.  Its pods are past their guarantee
-  together, and killing one of eight DDP pods would free an eighth of the GPUs
-  while the rest hang on the missing peer and the Job spends a `backoffLimit`
-  retry.  Every pod of the Job joins the sweep's `doomed` set (`_gang_of`), so its
-  GPUs count as freed and none is chosen again, and the Job is suspended.
+- **Preemption** (`_preempt_job`): a Job is preempted as a whole.  Its pods are
+  past their guarantee together, and killing one of eight DDP pods would free an
+  eighth of the GPUs while the rest hang on the missing peer and the Job spends a
+  `backoffLimit` retry.  So the victim pool offers each Job as **one** candidate
+  holding all its eligible pods' GPUs (`ControllerState.collapse_job_candidates`,
+  uid the Job's), and selection — the app's or the local fallback — weighs what
+  stopping it really frees rather than picking one pod and stopping eight.  A
+  chosen Job's pods all join the sweep's `doomed` set (`_gang_of`), and it is
+  suspended.  No app change: the candidate's `pod_uid` is opaque to it.
 - **Evictions** (a mid-window cancellation or owner change) suspend the Job once
   rather than deleting its pods (`_execute_evictions` with `client`/`config`).
   First, `_adopt_jobs` (planner `plan_job_adoptions`) moves the **whole** Job —
@@ -2216,13 +2254,18 @@ freed.
   otherwise split a gang across reservations or strand it on a cancelled lease.
 
 **Known gaps**: no atomicity across Jobs (a launcher Job and a worker Job, or a
-JobSet); the fit check sees GPUs on nodes, not CPU/memory there, volumes or pod
-(anti-)affinity; boundary preemption frees GPUs by count, not on the nodes a
-gang needs, so a booking-backed Job can wait on fragmentation after its window
-opens; a large on-demand Job can starve behind one-GPU leases taking each GPU as
-it frees (nothing reserves freed capacity for the head of the queue); a
-`parallelism` raised after admission grows the claim, and pods beyond what the
-reservation holds wait unadmitted.  **RBAC**: `get`, `list`, `watch`, `patch` on
+JobSet — which is now skipped as owned); the fit check sees GPUs on nodes, not
+CPU/memory there, volumes or pod (anti-)affinity; boundary preemption frees GPUs
+by count, not on the nodes a gang needs, so a booking-backed Job can wait on
+fragmentation after its window opens; a large on-demand Job can starve behind
+one-GPU leases taking each GPU as it frees (nothing reserves freed capacity for
+the head of the queue); "started" means every pod bound, not Ready; retries
+after a timeout are unlimited (growing backoff) and keep the Job's place in
+line; a stopping Job's lease and GPUs are released while its pods are still
+terminating; a `parallelism` raised after admission grows the claim, and pods
+beyond what the reservation holds wait unadmitted.  A comparison with Kueue's
+handling of all of this (Workloads, AdmissionChecks, `waitForPodsReady`,
+eviction) found these and the fixes above.  **RBAC**: `get`, `list`, `watch`, `patch` on
 `batch/jobs` (the chart's ClusterRole ships it).  User-facing documentation is
 `docs/POD-ANNOTATIONS.md` §9.
 
@@ -2521,7 +2564,7 @@ the claimed set and the grace re-arm path above applies.
 | `SINGLETON_LEASE_ENABLED` | `true` | Hold a `coordination.k8s.io` Lease so a second controller instance refuses to run (see **Singleton lease guard**); `false` disables |
 | `JOB_ADMISSION_ENABLED` | `false` | Admit Kubernetes Jobs labelled `galends/admission-mode` as a whole: unsuspend one once every pod it runs at once is covered by one reservation — a single on-demand lease in its name, one of its owner's bookings that holds the whole Job, or the booking it names — then admit its pods under it (see **Kubernetes Jobs admitted as a whole**). Ships dark; needs the chart's `batch/jobs` rule |
 | `JOB_ADMISSION_INTERVAL` | `30` | Seconds between Job admission passes; a pass also runs on any Job event, a reservation change, a pod's GPUs coming free, and when a waiting Job's booking opens |
-| `JOB_START_TIMEOUT_SECONDS` | `600` | How long an admitted Job's pods may take to all be bound to nodes before the Job is suspended again (its pods stopped together, at no cost to its `backoffLimit`) and requeued with a growing backoff. `0` = never |
+| `JOB_START_TIMEOUT_SECONDS` | `600` | How long an admitted Job's pods may take to all be bound to nodes before the Job is suspended again (its pods stopped together, at no cost to its `backoffLimit`) and requeued with a growing backoff — and, once started, how long it may run short of a placed pod (the recovery timeout). `0` = never |
 | `K8S_TLS_STRICT_VERIFY` | `true` | OpenSSL strict X.509 verification on the Kubernetes API connection. `false` clears `VERIFY_X509_STRICT`, which Python 3.13 enables by default, for clusters whose certificates lack an Authority Key Identifier (see **Strict TLS verification against the API server**). Not `verify_ssl: false` — chain, validity and hostname are still checked |
 | `POD_NAME` | *(hostname)* | This pod's name (downward API) — the Lease holder identity; falls back to `HOSTNAME`, then the system hostname |
 | `POD_NAMESPACE` | *(SA namespace)* | Namespace the Lease lives in (downward API); falls back to the service-account namespace file, then `default` |

@@ -25,7 +25,7 @@ PodWatcher                                   — async-generator based pod event
 JobWatcher                                   — the same stream over Jobs labelled galends/admission-mode
 get_template_gpu_count / get_job_pod_target  — a Job's ask: GPUs per pod (requests, else limits), pods at once
 get_owner_job_ref(pod)                       — the Job that controls a pod
-read_job / list_admission_jobs / job_is_gone — Job reads
+read_job / list_admission_jobs / lookup_job — Job reads
 patch_job_admission / annotate_job           — unsuspend (or suspend) a Job with its record, in one patch
 acquire_singleton_lease / renew_singleton_lease — coordination Lease duplicate-instance guard
 """
@@ -998,6 +998,15 @@ BOOKING_REFERENCE_ANNOTATION = "galends/booking-reference"
 JOB_ADMISSION_ATTEMPT_ANNOTATION = "galends/admission-attempt"
 JOB_STARTED_AT_ANNOTATION = "galends/started-at"
 
+# Read off the Job, and written by the controller too: keep it suspended.
+# ``true`` is a pause -- set by the Job's owner, or by the controller when
+# something other than it suspended the Job -- and lifts when removed.
+# ``conflict`` is written by the controller after something else kept changing
+# the Job's ``suspend`` against it, and means hands off entirely until removed.
+JOB_HOLD_ANNOTATION = "galends/admission-hold"
+JOB_HOLD_PAUSE = "true"
+JOB_HOLD_CONFLICT = "conflict"
+
 # The built-in Job controller's own spec.managedBy value.  Any other means a
 # different controller runs the Job's pods, and this one keeps its hands off.
 _BUILTIN_JOB_CONTROLLER = "kubernetes.io/job-controller"
@@ -1173,7 +1182,25 @@ def job_managed_elsewhere(job) -> Optional[str]:
         return "managed_by"
     if (getattr(job.metadata, "labels", None) or {}).get(KUEUE_QUEUE_LABEL):
         return "kueue"
+    for ref in getattr(job.metadata, "owner_references", None) or []:
+        # A Job some other object controls -- a JobSet, an MPIJob -- has its
+        # suspend set by that object, and the two would loop.  A CronJob only
+        # creates its Jobs and never flips their suspend, so it is fine.
+        if getattr(ref, "controller", False) and getattr(ref, "kind", None) != "CronJob":
+            return "owned"
     return None
+
+
+def get_job_hold(job) -> Optional[str]:
+    """The Job's ``galends/admission-hold``: ``conflict``, or ``true`` for any
+    other non-empty value (any hold an owner writes pauses), or ``None``."""
+    raw = get_job_annotation(job, JOB_HOLD_ANNOTATION)
+    if raw is None:
+        return None
+    value = raw.strip().lower()
+    if value in ("", "false", "no", "0", "off"):
+        return None
+    return JOB_HOLD_CONFLICT if value == JOB_HOLD_CONFLICT else JOB_HOLD_PAUSE
 
 
 # ---------------------------------------------------------------------------
@@ -1207,16 +1234,26 @@ async def read_job(name: str, namespace: str) -> "k8s_client.V1Job":
     return await _run(_batch_v1.read_namespaced_job, name, namespace)
 
 
-async def job_is_gone(name: str, namespace: str, uid: str) -> bool:
-    """Whether the Job *uid* no longer exists: a read 404s, or finds another
-    Job by that name.  Any other read failure is not evidence: ``False``."""
+async def lookup_job(name: str, namespace: str, uid: str) -> tuple[str, object]:
+    """Where the Job *uid* stands: ``("gone", None)`` when a read 404s or
+    finds another Job by that name, ``("present", job)`` when it is there, and
+    ``("unknown", None)`` on any other failure -- which is not evidence either
+    way."""
     try:
         obj = await read_job(name, namespace)
     except ApiException as exc:
-        return exc.status == 404
+        return ("gone", None) if exc.status == 404 else ("unknown", None)
     except Exception:  # noqa: BLE001
-        return False
-    return getattr(obj.metadata, "uid", None) != uid
+        return "unknown", None
+    if getattr(obj.metadata, "uid", None) != uid:
+        return "gone", None
+    return "present", obj
+
+
+def is_conflict(exc: BaseException) -> bool:
+    """Whether *exc* is the API server refusing a write made against a stale
+    ``resourceVersion`` (HTTP 409)."""
+    return isinstance(exc, ApiException) and exc.status == 409
 
 
 async def list_admission_jobs() -> list:
@@ -1239,6 +1276,7 @@ async def patch_job_admission(
     *,
     suspend: bool,
     annotations: dict[str, Optional[str]],
+    resource_version: Optional[str] = None,
 ) -> "k8s_client.V1Job":
     """Set *job*'s ``spec.suspend`` and its controller annotations in **one**
     patch, returning the Job as the API server now has it.
@@ -1250,10 +1288,12 @@ async def patch_job_admission(
     unlike its pod template, which is frozen once the Job first starts -- so
     this works on every Kubernetes version with ``spec.suspend``.
     """
-    body = {
-        "metadata": {"annotations": dict(annotations)},
-        "spec": {"suspend": suspend},
-    }
+    metadata: dict = {"annotations": dict(annotations)}
+    if resource_version:
+        # Optimistic concurrency: the API server refuses the patch (409) if
+        # the Job changed since the view this decision was made on.
+        metadata["resourceVersion"] = resource_version
+    body = {"metadata": metadata, "spec": {"suspend": suspend}}
     log.debug("%s", kv(
         event="k8s.patch_job", ns=namespace, job=name, suspend=suspend,
     ))
@@ -1261,14 +1301,20 @@ async def patch_job_admission(
 
 
 async def annotate_job(
-    name: str, namespace: str, annotations: dict[str, Optional[str]]
+    name: str,
+    namespace: str,
+    annotations: dict[str, Optional[str]],
+    resource_version: Optional[str] = None,
 ) -> "k8s_client.V1Job":
     """Set (or, with ``None``, remove) annotations on a Job's own metadata,
-    leaving its spec alone; return the Job as the API server now has it."""
+    leaving its spec alone; return the Job as the API server now has it.
+    *resource_version* makes it conditional, as for ``patch_job_admission``."""
+    metadata: dict = {"annotations": dict(annotations)}
+    if resource_version:
+        metadata["resourceVersion"] = resource_version
     log.debug("%s", kv(event="k8s.patch_job", ns=namespace, job=name))
     return await _run(
-        _batch_v1.patch_namespaced_job, name, namespace,
-        {"metadata": {"annotations": dict(annotations)}},
+        _batch_v1.patch_namespaced_job, name, namespace, {"metadata": metadata},
     )
 
 
@@ -2192,6 +2238,9 @@ JOB_NOT_ADMISSIBLE_REASON = "JobNotAdmissible"
 RESERVATION_UNAVAILABLE_REASON = "ReservationUnavailable"
 RESERVATION_TOO_SHORT_REASON = "ReservationTooShort"
 JOB_DOES_NOT_FIT_REASON = "JobDoesNotFit"
+JOB_HELD_REASON = "JobHeld"
+JOB_IGNORED_REASON = "JobIgnored"
+JOB_CONFLICT_REASON = "JobAdmissionConflict"
 
 _PENDING_POD_EVENTS: dict[str, tuple[str, str, str]] = {
     LEASE_REJECTED_REASON: ("Warning", "RequestOnDemandLease", "gpu-lease-rejected-"),
@@ -2221,6 +2270,14 @@ _PENDING_POD_EVENTS: dict[str, tuple[str, str, str]] = {
     RESERVATION_UNAVAILABLE_REASON: ("Warning", "AdmitJob", "gpu-reservation-unavailable-"),
     RESERVATION_TOO_SHORT_REASON: ("Warning", "AdmitJob", "gpu-reservation-too-short-"),
     JOB_DOES_NOT_FIT_REASON: ("Warning", "AdmitJob", "gpu-job-does-not-fit-"),
+    # Normal: its owner (or the controller, when something else suspended it)
+    # put it on hold with galends/admission-hold; nothing is wrong.
+    JOB_HELD_REASON: ("Normal", "AdmitJob", "gpu-job-held-"),
+    # Normal: another controller runs it, so this one leaves it alone.
+    JOB_IGNORED_REASON: ("Normal", "AdmitJob", "gpu-job-ignored-"),
+    # Warning: something else kept changing its suspend against this
+    # controller, which has stopped managing it until the hold is removed.
+    JOB_CONFLICT_REASON: ("Warning", "AdmitJob", "gpu-job-admission-conflict-"),
 }
 
 # events.k8s.io/v1's limit on an Event's note; the core/v1 API this module

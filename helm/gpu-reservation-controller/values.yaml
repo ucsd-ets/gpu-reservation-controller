@@ -324,7 +324,8 @@ config:
   jobAdmissionInterval: 30
   # How long an admitted Job's pods may take to all be bound to nodes before the
   # Job is suspended again (freeing every GPU its pods hold, at no cost to its
-  # backoffLimit) and requeued with a growing backoff.  0 = never.
+  # backoffLimit) and requeued with a growing backoff -- and, once started, how
+  # long it may run short of a placed pod.  0 = never.
   jobStartTimeoutSeconds: 600
 
   # OpenSSL strict X.509 verification on the connection to the Kubernetes API

@@ -258,8 +258,9 @@ class Config:
     job_admission_interval: int = 30
     # How long an admitted Job's pods may take to all be bound to nodes before
     # the Job is suspended again (freeing every GPU its pods hold, at no cost
-    # to its backoffLimit) and requeued.  For Jobs whose pods run together, a
-    # partial start holds GPUs while doing nothing.  0 = no timeout.
+    # to its backoffLimit) and requeued -- and, once started, how long it may
+    # run short of a placed pod (the recovery timeout).  For Jobs whose pods
+    # run together, a partial start holds GPUs while doing nothing.  0 = never.
     job_start_timeout_seconds: int = 600
 
     @classmethod
