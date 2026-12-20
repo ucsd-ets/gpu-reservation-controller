@@ -548,13 +548,19 @@ class _Tick:
         async def noop(*args, **kwargs):
             return None
 
-        async def attempt(state, uid, entry, gate=None):
+        async def attempt(state, uid, entry, gate=None, **_kwargs):
             self.attempts.append((uid, entry.reservation.id))
             if self.during_attempt is not None:
                 self.during_attempt(state, uid)
             return uid in admits
 
+        async def no_nodes(*args, **kwargs):
+            # The tick takes a node LIST whatever the on-demand flag (the
+            # per-GPU limits come from it); an empty cluster bounds nothing.
+            return {}
+
         monkeypatch.setattr(self.m, "snapshot_tolerated_pods", snapshot)
+        monkeypatch.setattr(self.m, "snapshot_node_gpu_inventory", no_nodes)
         monkeypatch.setattr(self.m, "_apply_guarantee_status", noop)
         monkeypatch.setattr(self.m, "_apply_reservation_facts", noop)
         monkeypatch.setattr(self.m, "_run_ondemand_admission", noop)
@@ -705,7 +711,7 @@ class TestRetryWaiters:
         attempts: list[tuple[str, int]] = []
         rec = _ProblemRecorder()
 
-        async def attempt(state_, uid, entry, gate=None):
+        async def attempt(state_, uid, entry, gate=None, **_kwargs):
             attempts.append((uid, entry.reservation.id))
             return admits
 

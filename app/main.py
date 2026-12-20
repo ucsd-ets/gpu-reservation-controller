@@ -46,7 +46,7 @@ from fastapi.responses import JSONResponse
 
 from . import trace
 from .config import Config, timezone_label
-from .log_fields import kv, scrub
+from .log_fields import changes, kv, scrub
 from .controller import (
     PENDING_TOPIC_ANNOTATIONS,
     PENDING_TOPIC_HOLD,
@@ -55,6 +55,7 @@ from .controller import (
     CapacityDiff,
     ControllerState,
     GuaranteeStatus,
+    LimitExcess,
     NearMiss,
     OnDemandCandidate,
     OnDemandGate,
@@ -67,9 +68,11 @@ from .controller import (
     build_preemption_plan,
     canceller_description,
     capacity_frees_up,
+    format_quantity,
     gpu_capacity_by_class,
     gpu_pod_record,
     node_counts_by_class,
+    per_gpu_limit_excess,
     placement_nodes,
     placement_stall_reason,
     reconcile_capacity,
@@ -79,12 +82,14 @@ from .controller import (
 )
 from .k8s_client import (
     ANNOTATION_IGNORED_REASON,
+    EXCEEDS_PER_GPU_LIMIT_REASON,
     LEASE_NAME,
     LEASE_REJECTED_REASON,
     MIN_RUNTIME_ANNOTATION,
     NO_MATCHING_NODE_REASON,
     NO_GPU_REQUEST_REASON,
     NO_RESERVATION_REASON,
+    PER_GPU_LIMIT_KEYS,
     RESERVATION_FULL_REASON,
     RESERVATION_TOO_SMALL_REASON,
     RUNTIME_GUARANTEE_ANNOTATION,
@@ -119,6 +124,7 @@ from .k8s_client import (
     emit_runtime_guaranteed_event,
     get_pod_annotation_problems,
     get_pod_booking_reference,
+    get_pod_cpu_memory_requests,
     get_pod_creation_timestamp,
     get_pod_galends_annotations,
     get_pod_gpu_count,
@@ -988,11 +994,14 @@ def _note_admitted(state: ControllerState, uid: str, entry: QueueEntry, pod) -> 
 async def _try_apply_toleration(
     state: ControllerState, uid: str, entry: QueueEntry,
     scheduling_gate_name: str | None = None,
+    *,
+    config: Optional[Config] = None,
 ) -> bool:
     """Check GPU budget and patch the toleration onto the pod if eligible.
 
     Returns ``True``  — entry should be removed from the queue (toleration
-                        applied, or the pod already carried it).
+                        applied, or the pod already carried it, went terminal,
+                        or is refused for its cpu / memory per GPU).
     Returns ``False`` — entry should remain; ``entry.next_attempt_at`` has
                         been pushed forward (budget full or transient error).
 
@@ -1000,6 +1009,13 @@ async def _try_apply_toleration(
     optimistically records the placement before any ``await`` so two concurrent
     attempts on the single event loop cannot both claim the same slot; the record
     is rolled back on failure.
+
+    The per-GPU cpu / memory limits are judged here against the re-read pod,
+    on every path, as the last word: a pod can wait in the queue for days while
+    its class's nodes are relabelled.  A refused pod's owner is told when
+    *config* is given (every caller in this module passes it).  On the JIT path
+    the refusal leaves the pod unadmitted, so ``_grant_and_admit`` cancels the
+    lease it was granted.
 
     **Does not** evaluate timing (window open/closed, retry cooldown); callers
     are responsible for those guards before invoking this function.
@@ -1046,6 +1062,17 @@ async def _try_apply_toleration(
                 reason="toleration_already_present",
             ))
         else:
+            excess = _per_gpu_limit_excess(
+                state, fresh_pod, entry.gpu_class_label, entry.gpu_requested
+            )
+            if excess:
+                state.release_pod(uid)
+                await _refuse_over_per_gpu_limits(
+                    config, state, uid, entry.pod_name, entry.pod_namespace,
+                    entry.gpu_class_label, entry.gpu_requested, excess,
+                    datetime.now(timezone.utc),
+                )
+                return True
             await apply_toleration(
                 entry.pod_name,
                 entry.pod_namespace,
@@ -1121,7 +1148,9 @@ async def _retry_waiters(
             or uid in state.occupancy.get(reservation_id, {})
         ):
             continue
-        if await _try_apply_toleration(state, uid, entry, config.scheduling_gate_name):
+        if await _try_apply_toleration(
+            state, uid, entry, config.scheduling_gate_name, config=config
+        ):
             state.dequeue_pod(uid)
 
 
@@ -1160,7 +1189,9 @@ async def _preflight_ondemand_candidate(
     Runs the controller-owned eligibility checks (formerly steps 1-5 of
     ``_try_request_lease``):
 
-    1. Re-read the pod; drop if gone/terminal/Unknown.
+    1. Re-read the pod; drop if gone/terminal/Unknown, or if it requests more
+       cpu or memory than its class's nodes allow per GPU (told to its owner
+       as ``ExceedsPerGpuLimit``; ``_refuse_over_per_gpu_limits``).
     2. Re-run the reserved-path routing check: a matching reservation may have
        appeared since the candidate was queued (a new booking, or simply time
        passing into the horizon) — route there instead of requesting a lease.
@@ -1236,6 +1267,20 @@ async def _preflight_with_fit(
         ))
         return _PREFLIGHT_REMOVE, None, None
 
+    # Per-GPU cpu / memory limits, judged against the re-read pod: its class's
+    # nodes may have been relabelled since it was routed.  Ahead of everything
+    # else, because no reservation or lease could admit it -- and a lease
+    # requested anyway would be charged and then revoked.
+    excess = _per_gpu_limit_excess(
+        state, fresh_pod, candidate.gpu_class_label, candidate.gpu_requested
+    )
+    if excess:
+        await _refuse_over_per_gpu_limits(
+            config, state, uid, candidate.pod_name, candidate.pod_namespace,
+            candidate.gpu_class_label, candidate.gpu_requested, excess, now,
+        )
+        return _PREFLIGHT_REMOVE, None, None
+
     # Step 2: a matching reservation may have appeared since this candidate
     # was queued (or since its last attempt) — prefer it over requesting a
     # fresh lease.
@@ -1268,7 +1313,9 @@ async def _preflight_with_fit(
                 slot_start(entry.reservation) <= fast_path_now < slot_end(entry.reservation)
                 and fast_path_now >= entry.next_attempt_at
             ):
-                if await _try_apply_toleration(state, uid, entry, config.scheduling_gate_name):
+                if await _try_apply_toleration(
+                    state, uid, entry, config.scheduling_gate_name, config=config
+                ):
                     state.dequeue_pod(uid)
             # Still queued -- its booking opens within the horizon -- so it now
             # waits for that, and the newest thing it was told (a denied lease,
@@ -1661,7 +1708,8 @@ async def _post_pending_status(
     not running: the app refusing its lease ask (``OnDemandLeaseDenied``,
     ``OnDemandLeaseRejected``), a class-wide pause (``OnDemandAdmissionPaused``),
     nothing able to admit the pod as written (``UnknownGpuClass``,
-    ``NoReservation``), an annotation it had to ignore (``AnnotationIgnored``)
+    ``NoReservation``, ``NoGpuRequest``, ``ExceedsPerGpuLimit``), an
+    annotation it had to ignore (``AnnotationIgnored``)
     and what its reservation is waiting on (``WaitingForReservation``,
     ``ReservationFull``, ``ReservationTooSmall``).  *key* is the Event's reason
     plus the text that varies with it; *emit* writes the Event.
@@ -2025,6 +2073,209 @@ async def _emit_no_gpu_request_event(
             reason=NO_GPU_REQUEST_REASON, gpu_class=gpu_class, gpu_count=0,
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# Per-GPU cpu / memory limits: refusing a pod that asks for too much
+# ---------------------------------------------------------------------------
+
+
+def _per_gpu_limit_excess(
+    state: ControllerState, pod, gpu_class: str, gpus: int
+) -> tuple[LimitExcess, ...]:
+    """What *pod* requests beyond its class's per-GPU cpu / memory limits.
+
+    Empty when it is within them -- or when the class bounds nothing, which is
+    also every class before the first node snapshot (fail-open, like the
+    guards).  The pod's own requests are only read when there is a limit to
+    hold them to.
+    """
+    limits = state.per_gpu_limits.get(gpu_class)
+    if not limits:
+        return ()
+    return per_gpu_limit_excess(get_pod_cpu_memory_requests(pod), gpus, limits)
+
+
+def _gpus_phrase(gpus: int) -> str:
+    return "1 GPU" if gpus == 1 else f"{gpus} GPUs"
+
+
+def _amount_phrase(resource: str, qty) -> str:
+    """``8 CPUs``, ``1 CPU``, ``64Gi of memory`` -- for an Event message."""
+    text = format_quantity(resource, qty)
+    if resource == "cpu":
+        return f"{text} CPU" if qty == 1 else f"{text} CPUs"
+    return f"{text} of {resource}"
+
+
+def _exceeds_per_gpu_limit_message(
+    gpu_class: str, gpus: int, excess: tuple[LimitExcess, ...], config: Config
+) -> str:
+    """What the owner of a pod refused for asking too much cpu or memory reads.
+
+    Names only what is over, both as the per-GPU limit and as the total the
+    pod's GPU count allows, because the allowance scaling with GPUs is the rule
+    the owner has to apply.  Built from the pod's requests and the class's
+    limits alone, so it changes only when one of those does and the shared
+    throttle restates it only on its repeat.
+    """
+    requested = " and ".join(_amount_phrase(e.resource, e.requested) for e in excess)
+    per_gpu = " and ".join(_amount_phrase(e.resource, e.per_gpu) for e in excess)
+    allowed = (
+        ""
+        if gpus == 1
+        else " -- " + " and ".join(_amount_phrase(e.resource, e.allowed) for e in excess)
+        + f" for {_gpus_phrase(gpus)}"
+    )
+    lower = " and ".join(e.resource for e in excess)
+    request_word = "request" if len(excess) == 1 else "requests"
+    return (
+        f"This pod requests {requested} with {_gpus_phrase(gpus)}, but gpu-class "
+        f"{_plain(gpu_class)} nodes allow at most {per_gpu} per GPU{allowed}. "
+        f"The GPU reservation controller will not admit it, under a reservation "
+        f"or on demand: a pod taking more than its GPUs' share of a node would "
+        f"leave too little for the node's other GPUs. Lower the pod's {lower} "
+        f"{request_word} (a limit stands in for an unset request; init "
+        f"containers count too) and recreate it; if this is wrong, "
+        f"{_support_phrase(config)}"
+    )
+
+
+async def _refuse_over_per_gpu_limits(
+    config: Optional[Config],
+    state: ControllerState,
+    uid: str,
+    pod_name: str,
+    namespace: str,
+    gpu_class: str,
+    gpus: int,
+    excess: tuple[LimitExcess, ...],
+    now: datetime,
+    *,
+    tell: bool = True,
+) -> None:
+    """Record that a pod was refused admission for its cpu / memory per GPU,
+    and tell its owner.
+
+    The caller has already taken the pod off whichever path it was on; this is
+    the log line and the ``ExceedsPerGpuLimit`` Event.  Told on the shared
+    pending-status throttle, like the other problems with the pod itself, and
+    only when *config* is given and *tell* is set (a pod not Pending has no one
+    waiting on it).  The refusal is re-judged whenever the pod is next routed --
+    each watch resync -- so a pod refused before its class's nodes were
+    relabelled is admitted once they allow it.
+    """
+    by_resource = {e.resource: e for e in excess}
+    cpu = by_resource.get("cpu")
+    memory = by_resource.get("memory")
+    log.info("%s", kv(
+        event="pod.refused", ns=namespace, pod=pod_name, clabel=gpu_class,
+        gpus=gpus, reason="exceeds_per_gpu_limit",
+        cpu=format_quantity("cpu", cpu.requested) if cpu else None,
+        cpu_per_gpu=format_quantity("cpu", cpu.per_gpu) if cpu else None,
+        memory=format_quantity("memory", memory.requested) if memory else None,
+        memory_per_gpu=format_quantity("memory", memory.per_gpu) if memory else None,
+    ))
+    if not tell or config is None or not config.pod_problem_event_enabled:
+        return
+    message = _exceeds_per_gpu_limit_message(gpu_class, gpus, excess, config)
+    await _post_pending_status(
+        config, state, uid, pod_name, namespace,
+        (EXCEEDS_PER_GPU_LIMIT_REASON, message), now,
+        lambda: emit_pending_pod_event(
+            uid, pod_name, namespace, message,
+            reason=EXCEEDS_PER_GPU_LIMIT_REASON, gpu_class=gpu_class, gpu_count=gpus,
+        ),
+    )
+
+
+# At most this many node names are listed per value in a
+# node_limits.inconsistent line; a class can have hundreds of nodes.
+_LIMIT_NODES_SHOWN = 5
+
+
+def _limit_text(resource: str, limits: dict) -> Optional[str]:
+    qty = limits.get(resource)
+    return None if qty is None else format_quantity(resource, qty)
+
+
+def _per_gpu_limit_breakdown(nodes: dict[str, dict]) -> str:
+    """Which of a class's nodes declare what, for each resource they disagree on.
+
+    ``cpu_per_gpu 8 on gpu-b1; 16 on gpu-a1, gpu-a2; not set on gpu-c1`` --
+    strictest first, as that is the value in force, and "not set" last.
+    """
+    parts = []
+    for resource in PER_GPU_LIMIT_KEYS:
+        groups: dict[Optional[object], list[str]] = {}
+        for node in sorted(nodes):
+            groups.setdefault(nodes[node].get(resource), []).append(node)
+        if len(groups) < 2:
+            continue
+        ordered = sorted(
+            groups.items(), key=lambda item: (item[0] is None, item[0] or 0),
+        )
+        phrases = []
+        for qty, names in ordered:
+            shown = ", ".join(names[:_LIMIT_NODES_SHOWN])
+            if len(names) > _LIMIT_NODES_SHOWN:
+                shown += f" (+{len(names) - _LIMIT_NODES_SHOWN} more)"
+            value = "not set" if qty is None else format_quantity(resource, qty)
+            phrases.append(f"{value} on {shown}")
+        parts.append(f"{resource}_per_gpu " + "; ".join(phrases))
+    return ". ".join(parts)
+
+
+def _refresh_per_gpu_limits(
+    state: ControllerState, declared: dict[str, dict[str, dict]]
+) -> None:
+    """Adopt the per-GPU limits one good node snapshot declared, and say what moved.
+
+    Every queue tick and the startup seed call it, so a node that joins, leaves
+    or is relabelled is noticed within one ``QUEUE_PROCESSOR_INTERVAL``.  Only a
+    class whose nodes' declarations changed says anything -- a quiet cluster,
+    and one that does not use the labels, logs nothing:
+
+    - ``node_limits.changed`` (INFO) when the limits the class enforces move --
+      at startup, from nothing;
+    - ``node_limits.inconsistent`` (WARNING) when its nodes disagree, naming
+      which declare what, since every pod of the class is held to the strictest;
+    - ``node_limits.consistent`` (INFO) when nodes that disagreed now agree.
+    """
+    for change in state.install_per_gpu_limits(declared):
+        if change.old != change.new:
+            log.info("%s", kv(
+                event="node_limits.changed", clabel=change.gpu_class,
+                nodes=len(change.nodes),
+                **changes({
+                    f"{resource}_per_gpu": (
+                        _limit_text(resource, change.old),
+                        _limit_text(resource, change.new),
+                    )
+                    for resource in PER_GPU_LIMIT_KEYS
+                    if change.old.get(resource) != change.new.get(resource)
+                }),
+            ))
+        if not change.agrees:
+            log.warning("%s", kv(
+                event="node_limits.inconsistent", clabel=change.gpu_class,
+                nodes=len(change.nodes),
+                cpu_per_gpu=_limit_text("cpu", change.new),
+                memory_per_gpu=_limit_text("memory", change.new),
+                detail=(
+                    f"{_per_gpu_limit_breakdown(change.nodes)}. Every pod of the "
+                    f"class is held to the strictest value, so it is refused even "
+                    f"where a node would allow more; make the nodes agree, or give "
+                    f"the differing ones a GPU class of their own"
+                ),
+            ))
+        elif not change.agreed_before:
+            log.info("%s", kv(
+                event="node_limits.consistent", clabel=change.gpu_class,
+                nodes=len(change.nodes),
+                cpu_per_gpu=_limit_text("cpu", change.new),
+                memory_per_gpu=_limit_text("memory", change.new),
+            ))
 
 
 def _placement_nodes(
@@ -2863,7 +3114,9 @@ async def _grant_and_admit(
             next_attempt_at=now,
             group_label=candidate.group_label,
         )
-        admitted_queue = await _try_apply_toleration(state, uid, entry, config.scheduling_gate_name)
+        admitted_queue = await _try_apply_toleration(
+            state, uid, entry, config.scheduling_gate_name, config=config
+        )
         admitted = uid in state.occupancy.get(lease.id, {})
         if not admitted:
             log.warning("%s", kv(
@@ -3265,7 +3518,9 @@ async def pod_watch_loop(
     - MODIFIED with toleration present → dequeue from candidates (already placed)
 
     A pod matching neither path (no admittable/future reservation, and not
-    JIT-eligible) is left Pending.
+    JIT-eligible) is left Pending.  So is one requesting no GPUs
+    (``NoGpuRequest``), and one requesting more cpu or memory than its class's
+    nodes allow per GPU (``ExceedsPerGpuLimit``): both take no path at all.
     """
     watcher = PodWatcher(label_selector="gpu-class")
     horizon = timedelta(minutes=config.ondemand_horizon_minutes)
@@ -3431,6 +3686,31 @@ async def pod_watch_loop(
                                     gpu_class_label, now,
                                 )
                         continue
+                    # A pod asking for more cpu or memory than its GPUs allow on
+                    # its class's nodes is refused on every path: queued for a
+                    # booking, it would only be refused when the window opened,
+                    # and on demand it would be charged for a lease it may not
+                    # use.  Told on first sight and each resync, like the no-GPU
+                    # pod above -- and re-judged then, so a pod refused before
+                    # its class's nodes were relabelled is admitted once they
+                    # allow it.  Unlike a GPU request the verdict can change
+                    # between events (the limits move with the nodes, and an
+                    # in-place resize moves the requests), so a MODIFIED that
+                    # takes the pod off a path it was on says so too.
+                    excess = _per_gpu_limit_excess(state, pod, gpu_class_label, gpu_count)
+                    if excess:
+                        was_routed = (
+                            uid in state.task_queue or uid in state.ondemand_candidates
+                        )
+                        state.remove_ondemand_candidate(uid)
+                        state.dequeue_pod(uid)
+                        if event_type == "ADDED" or was_routed:
+                            await _refuse_over_per_gpu_limits(
+                                config, state, uid, name, namespace,
+                                gpu_class_label, gpu_count, excess, now,
+                                tell=phase == "Pending",
+                            )
+                        continue
                     admittable = state.find_admittable_reservation(
                         namespace, gpu_class_label, gpu_count, now, horizon, group_label
                     )
@@ -3465,7 +3745,10 @@ async def pod_watch_loop(
                                         event="pod.fast_path", ns=namespace, pod=name,
                                         rid=entry.reservation.id,
                                     ))
-                                    if await _try_apply_toleration(state, uid, entry, config.scheduling_gate_name):
+                                    if await _try_apply_toleration(
+                                        state, uid, entry, config.scheduling_gate_name,
+                                        config=config,
+                                    ):
                                         state.dequeue_pod(uid)
                                 # Not admitted on the spot: say what it waits for
                                 # -- its window, or (having lost a race for the
@@ -3849,17 +4132,30 @@ async def _seed_node_feasibility(state: ControllerState, config: Config) -> None
     waiting at a restart or rollout -- a pod pinned to full nodes above all --
     was granted an SU-charged lease it could not start under.  Best-effort: a
     failure is logged and leaves the maps empty, which is how they started.
+
+    The per-GPU cpu / memory limits come from the same node LIST and are
+    seeded whether or not on-demand admission is on: they bind the reserved
+    path too, whose fast path admits a replayed pod inside an open window at
+    once -- before any tick -- and the replay is when every pod that arrived
+    while the controller was down is judged.  So the node LIST is taken first,
+    and the limits installed before the pod LIST that only the guards need.
     """
-    if not config.ondemand_lease_enabled:
-        return
     taken_at = datetime.now(timezone.utc)
     node_labels: dict[str, dict[str, str]] = {}
+    node_limits: dict[str, dict[str, dict]] = {}
+    try:
+        inventory = await snapshot_node_gpu_inventory(
+            TOLERATION_KEY, labels_out=node_labels, limits_out=node_limits
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("%s", kv(event="startup.node_feasibility_failed", err=exc), exc_info=True)
+        return
+    _refresh_per_gpu_limits(state, node_limits)
+    if not config.ondemand_lease_enabled:
+        return
     try:
         snapshot = await snapshot_tolerated_pods(
             TOLERATION_KEY, config.required_group_label, config.default_usage_group
-        )
-        inventory = await snapshot_node_gpu_inventory(
-            TOLERATION_KEY, labels_out=node_labels
         )
     except Exception as exc:  # noqa: BLE001
         log.warning("%s", kv(event="startup.node_feasibility_failed", err=exc), exc_info=True)
@@ -4046,7 +4342,9 @@ async def _run_queue_tick(
     # merged lease never lingers holding capacity / accruing SU.
     await _drain_pending_merge_cancels(state, client)
 
-    # One node inventory per tick feeds guards 1b, 3, 4 and 5.  It is joined
+    # One node inventory per tick feeds guards 1b, 3, 4 and 5, and the per-GPU
+    # cpu / memory limits -- which bind every admission path, so the LIST is
+    # taken whether or not on-demand admission is on.  It is joined
     # with this tick's tolerated `snapshot`, deliberately reused rather than
     # re-fetched alongside `inventory` (avoids a second wide pod LIST this
     # tick).  The two calls are not atomic; a pod that binds or ends in the gap
@@ -4056,15 +4354,20 @@ async def _run_queue_tick(
     # admission for a class based on unknown physical state.
     inventory: Optional[dict[str, dict[str, int]]] = None
     node_labels: dict[str, dict[str, str]] = {}
-    if config.ondemand_lease_enabled and snapshot is not None:
+    node_limits: dict[str, dict[str, dict]] = {}
+    if snapshot is not None:
         try:
             inventory = await snapshot_node_gpu_inventory(
-                TOLERATION_KEY, labels_out=node_labels
+                TOLERATION_KEY, labels_out=node_labels, limits_out=node_limits
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("%s", kv(
                 event="queue.snapshot_failed", target="node_inventory", err=exc,
             ), exc_info=True)
+    if inventory is not None:
+        # Before the reserved path below, so a pod admitted this tick is held
+        # to the limits its class's nodes declare now.
+        _refresh_per_gpu_limits(state, node_limits)
     if snapshot is not None:
         # *now* was read before the pod LIST went out, so it bounds the
         # snapshot from below, which is what the rebuild needs.
@@ -4131,7 +4434,9 @@ async def _run_queue_tick(
             continue
 
         # --- window is active: attempt to apply the toleration ---
-        if await _try_apply_toleration(state, uid, entry, config.scheduling_gate_name):
+        if await _try_apply_toleration(
+            state, uid, entry, config.scheduling_gate_name, config=config
+        ):
             to_remove.append(uid)
         elif state.task_queue.get(uid) is entry:
             await _tell_queued_status(config, state, uid, entry, now)

@@ -334,7 +334,9 @@ the controller's log, wherever ignoring it changes what happens to the pod — s
 demand; whether it *is* depends first on its owner's bookings. The controller
 routes a pod by taking the first of these that applies — unless the pod requests
 no `nvidia.com/gpu` at all, in which case it is ignored by every path and told
-so (`NoGpuRequest`, §5.3):
+so (`NoGpuRequest`, §5.3), or more cpu or memory than its GPU class's nodes
+allow per GPU, in which case it is refused on every path and told so
+(`ExceedsPerGpuLimit`, §5.3):
 
 1. A booking of the owner's for the pod's GPU class (and usage group, where the
    cluster matches by group) that is open now, or opens within
@@ -719,7 +721,7 @@ begins.
 
 ### 5.3 When the pod itself needs fixing
 
-§5.1 and §5.2 report things outside the pod.  These five report the pod: the
+§5.1 and §5.2 report things outside the pod.  These seven report the pod: the
 controller cannot act on it *as written*, and waiting will not change that —
 the pod has to be corrected (usually: fix it and recreate it) or, if it looks
 right, reported to support.
@@ -729,6 +731,7 @@ right, reported to support.
 | `OnDemandLeaseRejected` | The reservation service did not recognise something the pod's on-demand request named: its **usage group** (the usual cause — a mistyped group label or `galends/usage-group` annotation), its user (the pod's namespace) or its GPU class. The Event quotes the service's reason, the user and group that were sent, and where the group came from — the pod's label, its annotation, or the cluster's default when the pod named none. If you hold a booking of this class under a *different* usage group, it says so. |
 | `UnknownGpuClass` | The pod's `gpu-class` label is not a GPU class the reservation service knows, so no reservation can match it and it cannot be admitted on demand. The Event lists the classes that do exist. |
 | `NoGpuRequest` | The pod has a `gpu-class` label but no container requests an `nvidia.com/gpu`, so the controller ignores it: it is not admitted under a reservation or on demand. Set `resources.limits` `nvidia.com/gpu` on the container that needs the GPU and recreate the pod — or drop the `gpu-class` label if it needs none. |
+| `ExceedsPerGpuLimit` | The pod requests more cpu or memory than its GPU class's nodes allow **per GPU it requests**. A cluster may give each GPU a share of its node's CPUs and memory, so that no pod takes so much of a node that the node's other GPUs cannot be used; the share scales with the GPUs a pod requests (a 2-GPU pod may request twice as much). The pod is not admitted under a reservation or on demand. The Event says what the pod requests and what its GPUs allow. Lower the request and recreate the pod: every container counts, including sidecars and init containers (an init container's request is held for the pod's whole life), and a limit counts where no request is set. If the cluster relaxes the limit, a waiting pod goes ahead without being recreated. |
 | `NoReservation` | No reservation matches the pod, and it does not qualify for on-demand admission either, so nothing will ever admit it as it stands. The Event gives every reason — on-demand admission is not enabled on this cluster; or the pod has no (or an invalid) `galends/minimum-runtime-seconds`; or it names no usage group — and names any booking you hold that the pod narrowly misses: the right class under another usage group, or another class. |
 | `AnnotationIgnored` | One of the pod's `galends/*` annotations was invalid, or asks for something this cluster does not offer, and was ignored in a way that changes what happens: the cluster's default minimum runtime is used instead of yours, or the pod is admitted with a guaranteed runtime (charged like any on-demand lease) instead of on a best-effort basis.  A pod that waits for its reservation instead of being admitted now because of one is told in its §5.4 Event instead. |
 | `NoMatchingNode` | The pod's `nodeSelector`, or the required part of its node affinity, rules out every schedulable node of its GPU class — a mistyped host name, a hardware label the class does not have, or a node that is cordoned or down — so it could not start there and no on-demand lease is requested for it. The Event quotes the constraint, and names any other GPU class whose nodes it *does* match, since asking for one class's hardware under another's `gpu-class` label is a common cause. The controller keeps checking on its queue interval (5 minutes by default), so a pod waiting on a cordoned or down node goes ahead once the node is back. |
