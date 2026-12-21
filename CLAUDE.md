@@ -2165,6 +2165,24 @@ gated by `POD_PROBLEM_EVENT_ENABLED`):
    in occupancy, so `_grant_and_admit` issues its compensating cancel.  It
    gained a keyword-only `config` for the Event; without one it still refuses.
 
+**A Job admitted as a whole is judged as a whole** (`main._job_limit_excess`
+over `ManagedJob.pod_requests`, which `_job_view` reads off the pod template --
+requests, else limits, since a template is not defaulted), and its pods are
+**not** judged one by one: routing hands a managed Job's pod to `_route_job_pod`
+before the per-pod check, and `_try_apply_toleration` skips an entry carrying a
+`job_uid`.  Judging the pods would be wrong twice over: an over-limit Job would
+be unsuspended and every pod refused until the start timeout re-suspended it,
+and a replacement pod of a running Job refused after a limit tightened would
+leave the gang short, so the timeout would stop the whole Job over a pod
+identical to the ones already running.  The verdict is given in three places,
+mirroring the pod's: the admission pass (`_run_job_admission`, beside the Job's
+static `problems`, told in the same `JobNotAdmissible` message -- live state,
+so a Job refused under a tight limit is admitted once it relaxes); the
+on-demand Job preflight (`_preflight_job_candidate`, so no lease is asked for);
+and `_admit_job` itself, the last word before the unsuspend, where a refusal on
+the lease path leaves `_admit_job_under_lease` to cancel the lease it was
+granted.  Logged as `job.not_admissible reason=exceeds_per_gpu_limit`.
+
 **Not covered, deliberately.**
 
 - **Admitted pods are never re-judged.**  Tightening a limit evicts nothing, and
@@ -2209,7 +2227,9 @@ own annotations carry what the spec cannot: `galends/minimum-runtime-seconds`
 `DEFAULT_USAGE_GROUP` standing in, exactly as for a pod), and for
 `reservation-id` the booking, `galends/reservation-id` (`42` or `res-42`).
 `main._job_view` digests a Job into `controller.ManagedJob` and lists what stops
-it being admitted as written (`problems`, told as `JobNotAdmissible`).  A Job
+it being admitted as written (`problems`, told as `JobNotAdmissible`; a Job
+whose pods exceed their class's per-GPU cpu or memory limit is told the same
+way -- see **Per-GPU cpu and memory limits**).  A Job
 whose `spec.managedBy` names another controller, that carries Kueue's
 `kueue.x-k8s.io/queue-name`, or that another object controls (a JobSet, an
 MPIJob — any controller `ownerReference` but a CronJob's) is left alone

@@ -1070,6 +1070,11 @@ kubectl get nodes -L galends/max-cpu-per-gpu,galends/max-memory-per-gpu
   (`POD_PROBLEM_EVENT_ENABLED`); the operator gets `pod.refused`.  A refused pod
   is re-judged at each watch resync (~10 min), so relaxing the limit admits it
   without recreating it.
+- **A Job admitted as a whole** (`galends/admission-mode`) is judged once,
+  before it is unsuspended: each of its pods is one template, so if one pod is
+  over, the whole Job stays suspended and is told why (`JobNotAdmissible`).
+  Its pods are then not judged one by one, so a replacement pod of a running
+  Job is not refused after a limit tightens.
 - **Admitted pods are never re-judged.**  Tightening a limit does not evict
   anything already running.  An in-place resize of a running pod
   (`pods/resize`) is not seen at all; enforce that with a

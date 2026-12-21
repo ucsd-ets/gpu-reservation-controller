@@ -986,3 +986,169 @@ class TestTickAndSeed:
             asyncio.run(m._seed_node_feasibility(state, make_config()))
         assert state.per_gpu_limits == {GPU_CLASS_LABEL: {"cpu": D(8)}}
         assert len(_lines(caplog, "startup.node_feasibility_failed")) == 1
+
+
+# ---------------------------------------------------------------------------
+# Kubernetes Jobs: judged once, as a whole, before they are admitted
+# ---------------------------------------------------------------------------
+
+from tests import test_job_admission as jobs  # noqa: E402  (the Job builders)
+
+
+def _job_obj(cpu="16", memory=None, *, mode="reservation", gpus=2, parallelism=2,
+             annotations=None):
+    """A managed Job whose pod template sets cpu / memory *limits* only: a pod
+    template is not limits-to-requests defaulted, so the limits are what a
+    reader must fall back to."""
+    obj = jobs._job_obj(
+        mode=mode, gpus=gpus, parallelism=parallelism,
+        annotations={"galends/minimum-runtime-seconds": "3600", **(annotations or {})},
+    )
+    limits = {"nvidia.com/gpu": str(gpus)}
+    if cpu is not None:
+        limits["cpu"] = cpu
+    if memory is not None:
+        limits["memory"] = memory
+    obj.spec.template.spec.containers = [
+        SimpleNamespace(resources=SimpleNamespace(requests=None, limits=limits))
+    ]
+    return obj
+
+
+class TestJobs:
+    def test_the_view_reads_the_templates_requests_limits_standing_in(self, monkeypatch):
+        m = _main_module(monkeypatch)
+        view = m._job_view(_job_obj(cpu="16", memory="64Gi"), jobs._config())
+        assert view.pod_requests == {"cpu": D(16), "memory": D(64 * GI)}
+
+    def test_a_job_over_the_limit_is_not_admitted_and_is_told_why(self, monkeypatch):
+        m = _main_module(monkeypatch)
+        obj = _job_obj(cpu="16")
+        api = jobs._JobApi(obj)
+        rec = jobs._wire(monkeypatch, m, api)
+        config = jobs._config()
+        state = _limited(jobs._state(jobs._booking(1, gpus=4)), cpu="4")
+        jobs._install(state, m, obj, config)
+
+        asyncio.run(m._run_job_admission(state, jobs._Client(), config))
+
+        assert api.patches == []
+        assert not state.jobs["job-1"].admitted
+        [(reason, kind, message)] = rec.events
+        assert (reason, kind) == ("JobNotAdmissible", "Job")
+        assert (
+            f"each of its pods requests 16 CPUs with 2 GPUs, but gpu-class "
+            f"{GPU_CLASS_LABEL} nodes allow at most 4 CPUs per GPU -- 8 CPUs for 2 GPUs"
+        ) in message
+        assert message.endswith("It stays suspended until that is fixed; if it looks "
+                                "right, contact support.")
+
+    def test_the_allowance_is_per_pod_not_per_job(self, monkeypatch):
+        # Two 2-GPU pods at 8 CPUs each: within 4 per GPU, though the Job as a
+        # whole requests 16 CPUs for its 4 GPUs.
+        m = _main_module(monkeypatch)
+        obj = _job_obj(cpu="8")
+        api = jobs._JobApi(obj)
+        rec = jobs._wire(monkeypatch, m, api)
+        config = jobs._config()
+        state = _limited(jobs._state(jobs._booking(1, gpus=4)), cpu="4")
+        jobs._install(state, m, obj, config)
+
+        asyncio.run(m._run_job_admission(state, jobs._Client(), config))
+
+        assert len(api.patches) == 1 and state.jobs["job-1"].admitted
+        assert [e[0] for e in rec.events] == ["JobAdmitted"]
+
+    def test_an_on_demand_job_over_the_limit_asks_for_no_lease(self, monkeypatch):
+        m = _main_module(monkeypatch)
+        obj = _job_obj(cpu="16", mode="on-demand",
+                       annotations={"galends/usage-group": GROUP_NAME})
+        api = jobs._JobApi(obj)
+        rec = jobs._wire(monkeypatch, m, api)
+        config = jobs._config()
+        state = _limited(jobs._state(), cpu="4")
+        jobs._install(state, m, obj, config)
+        client = jobs._Client({"job-1": jobs._lease(40, gpus=4)})
+
+        asyncio.run(m._run_job_admission(state, client, config))
+
+        assert client.creates == [] and api.patches == []
+        assert "job-1" not in state.ondemand_candidates
+        assert [e[0] for e in rec.events] == ["JobNotAdmissible"]
+
+    def test_a_candidate_added_before_the_limit_tightened_is_dropped(self, monkeypatch):
+        m = _main_module(monkeypatch)
+        obj = _job_obj(cpu="16", mode="on-demand",
+                       annotations={"galends/usage-group": GROUP_NAME})
+        jobs._wire(monkeypatch, m, jobs._JobApi(obj))
+        config = jobs._config()
+        state = jobs._state()
+        job = jobs._install(state, m, obj, config)
+        m._ensure_job_candidate(state, config, job, datetime.now(timezone.utc))
+        candidate = state.ondemand_candidates["job-1"]
+        _limited(state, cpu="4")
+
+        status, ask, _fit = asyncio.run(m._preflight_job_candidate(
+            state, config, "job-1", candidate,
+        ))
+        assert (status, ask) == (m._PREFLIGHT_REMOVE, None)
+
+    def test_the_unsuspend_itself_refuses_and_a_granted_lease_is_cancelled(
+        self, monkeypatch
+    ):
+        # The limits tightened between the batch's preflight and the grant.
+        m = _main_module(monkeypatch)
+        obj = _job_obj(cpu="16", mode="on-demand",
+                       annotations={"galends/usage-group": GROUP_NAME})
+        api = jobs._JobApi(obj)
+        jobs._wire(monkeypatch, m, api)
+        config = jobs._config()
+        state = jobs._state()
+        job = jobs._install(state, m, obj, config)
+        m._ensure_job_candidate(state, config, job, datetime.now(timezone.utc))
+        candidate = state.ondemand_candidates["job-1"]
+        _limited(state, cpu="4")
+        client = jobs._Client()
+        lease = jobs._lease(40, gpus=4)
+
+        done = asyncio.run(m._admit_job_under_lease(
+            state, client, config, candidate, lease, datetime.now(timezone.utc),
+        ))
+
+        assert done is False
+        assert api.patches == []
+        assert client.cancels == [(40, "controller-revoked")]
+        assert all(r.id != 40 for r in state.reservations)
+
+    def test_an_admitted_jobs_pod_is_not_judged_again_one_by_one(self, monkeypatch):
+        # Admitted under the old limits; the class has since tightened.  Its
+        # replacement pod is the same template as the ones already running, and
+        # refusing it would only leave the gang short.
+        m = _main_module(monkeypatch)
+        pod = jobs._pod("p1")
+        pod.spec.containers = [_gpu_container(gpus="2", cpu="16")]
+        rec = jobs._wire(monkeypatch, m, pods={"p1": pod})
+        config = jobs._config()
+        state = _limited(jobs._state(jobs._booking(1, gpus=4)), cpu="4")
+        state.jobs["job-1"] = jobs._managed(admitted=1, suspended=False)
+        monkeypatch.setattr(m, "PodWatcher", lambda **kw: _FakeWatcher([("ADDED", pod)]))
+
+        asyncio.run(m.pod_watch_loop(state, jobs._Client(), config))
+
+        assert rec.tolerated == [("train-p1", "res-1")]
+        assert not any(e[0] == EXCEEDS_PER_GPU_LIMIT_REASON for e in rec.events)
+
+    def test_a_pending_jobs_pod_over_the_limit_is_held_not_refused(self, monkeypatch):
+        m = _main_module(monkeypatch)
+        pod = jobs._pod("p1")
+        pod.spec.containers = [_gpu_container(gpus="2", cpu="16")]
+        rec = jobs._wire(monkeypatch, m)
+        config = jobs._config()
+        state = _limited(jobs._state(), cpu="4")
+        state.jobs["job-1"] = jobs._managed()
+        monkeypatch.setattr(m, "PodWatcher", lambda **kw: _FakeWatcher([("ADDED", pod)]))
+
+        asyncio.run(m.pod_watch_loop(state, jobs._Client(), config))
+
+        assert "p1" in state.held_job_pods
+        assert rec.events == []  # its Job is what is told, by the admission pass

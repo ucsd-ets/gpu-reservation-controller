@@ -1307,7 +1307,7 @@ pod's (§5): a changed status at once, an unchanged one every
 | `WaitingForNode` | Normal | Covered, but the free GPUs cannot place every pod at once right now. |
 | `JobDoesNotFit` | Warning | The class's nodes cannot place every pod at once even when idle. |
 | `NoMatchingNode` | Warning | Its node selector or affinity allows none of the class's nodes. |
-| `JobNotAdmissible` | Warning | Something on the Job is missing or invalid; the message says what. |
+| `JobNotAdmissible` | Warning | Something on the Job is missing or invalid, or each of its pods requests more cpu or memory than its GPU class's nodes allow per GPU (the same limit as a pod's `ExceedsPerGpuLimit`, §5.3, judged once for the whole Job before it is unsuspended); the message says what. |
 | `JobSuspended` | Warning | Suspended again — see 9.4. |
 | `JobHeld` | Normal | On hold (`galends/admission-hold`), so not admitted. |
 | `JobIgnored` | Normal | Another controller sets its `suspend`, so this one leaves it alone. |

@@ -937,6 +937,10 @@ class ManagedJob:
     start_time: Optional[datetime] = None    # status.startTime: set when unsuspended
     started_at: Optional[datetime] = None    # galends/started-at: all pods bound
     placement: Optional[NodeMatcher] = None  # the template's node selector / affinity
+    # What one pod of the Job requests of cpu and memory (requests, else
+    # limits: a pod template is not defaulted), judged against its class's
+    # per-GPU limits before the Job is admitted.  None: not read.
+    pod_requests: Optional[dict[str, Decimal]] = None
     problems: tuple[str, ...] = ()
     annotations: Optional[dict[str, str]] = None  # galends/* annotations, for the app
     # galends/admission-hold: "true" (paused: never unsuspended, suspended if

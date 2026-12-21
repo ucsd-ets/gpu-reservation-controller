@@ -1169,7 +1169,9 @@ async def _try_apply_toleration(
                 reason="toleration_already_present",
             ))
         else:
-            excess = _per_gpu_limit_excess(
+            # A Job's pod is covered by the verdict on its whole Job
+            # (_job_limit_excess), given before the Job was unsuspended.
+            excess = () if entry.job_uid is not None else _per_gpu_limit_excess(
                 state, fresh_pod, entry.gpu_class_label, entry.gpu_requested
             )
             if excess:
@@ -1612,7 +1614,12 @@ async def _preflight_job_candidate(
     candidate.held_by_overcommit = False
     candidate.held_by_node_fit = False
     job = state.jobs.get(candidate.job_uid or "")
-    if job is None or not job.pending or job.problems or job.mode != JOB_MODE_ON_DEMAND:
+    if (
+        job is None or not job.pending or job.problems or job.mode != JOB_MODE_ON_DEMAND
+        # Over its class's per-GPU limits since the pass added it: the next
+        # pass tells its owner, and no lease is asked for meanwhile.
+        or _job_limit_excess(state, job)
+    ):
         return _PREFLIGHT_REMOVE, None, None
 
     plan = state.plan_job_reservation(job, now, mode=JOB_MODE_RESERVATION)
@@ -2345,6 +2352,11 @@ async def _emit_no_gpu_request_event(
 # ---------------------------------------------------------------------------
 
 
+# The reason a pod or a Job is refused for its cpu / memory per GPU, on
+# pod.refused and job.not_admissible alike.
+EXCEEDS_PER_GPU_LIMIT = "exceeds_per_gpu_limit"
+
+
 def _per_gpu_limit_excess(
     state: ControllerState, pod, gpu_class: str, gpus: int
 ) -> tuple[LimitExcess, ...]:
@@ -2373,16 +2385,15 @@ def _amount_phrase(resource: str, qty) -> str:
     return f"{text} of {resource}"
 
 
-def _exceeds_per_gpu_limit_message(
-    gpu_class: str, gpus: int, excess: tuple[LimitExcess, ...], config: Config
-) -> str:
-    """What the owner of a pod refused for asking too much cpu or memory reads.
+def _excess_phrases(
+    gpus: int, excess: tuple[LimitExcess, ...]
+) -> tuple[str, str]:
+    """``("32 CPUs with 2 GPUs", "8 CPUs per GPU -- 16 CPUs for 2 GPUs")``.
 
-    Names only what is over, both as the per-GPU limit and as the total the
-    pod's GPU count allows, because the allowance scaling with GPUs is the rule
-    the owner has to apply.  Built from the pod's requests and the class's
-    limits alone, so it changes only when one of those does and the shared
-    throttle restates it only on its repeat.
+    What is requested and what the GPUs allow, naming only what is over: as the
+    per-GPU limit and as the total the GPU count allows, because the allowance
+    scaling with GPUs is the rule the owner has to apply.  Shared by the pod's
+    Event and a Job's, so the two state the rule identically.
     """
     requested = " and ".join(_amount_phrase(e.resource, e.requested) for e in excess)
     per_gpu = " and ".join(_amount_phrase(e.resource, e.per_gpu) for e in excess)
@@ -2392,17 +2403,58 @@ def _exceeds_per_gpu_limit_message(
         else " -- " + " and ".join(_amount_phrase(e.resource, e.allowed) for e in excess)
         + f" for {_gpus_phrase(gpus)}"
     )
+    return f"{requested} with {_gpus_phrase(gpus)}", f"{per_gpu} per GPU{allowed}"
+
+
+def _exceeds_per_gpu_limit_message(
+    gpu_class: str, gpus: int, excess: tuple[LimitExcess, ...], config: Config
+) -> str:
+    """What the owner of a pod refused for asking too much cpu or memory reads.
+
+    Built from the pod's requests and the class's limits alone, so it changes
+    only when one of those does and the shared throttle restates it only on its
+    repeat.
+    """
+    requested, allowed = _excess_phrases(gpus, excess)
     lower = " and ".join(e.resource for e in excess)
     request_word = "request" if len(excess) == 1 else "requests"
     return (
-        f"This pod requests {requested} with {_gpus_phrase(gpus)}, but gpu-class "
-        f"{_plain(gpu_class)} nodes allow at most {per_gpu} per GPU{allowed}. "
+        f"This pod requests {requested}, but gpu-class {_plain(gpu_class)} nodes "
+        f"allow at most {allowed}. "
         f"The GPU reservation controller will not admit it, under a reservation "
         f"or on demand: a pod taking more than its GPUs' share of a node would "
         f"leave too little for the node's other GPUs. Lower the pod's {lower} "
         f"{request_word} (a limit stands in for an unset request; init "
         f"containers count too) and recreate it; if this is wrong, "
         f"{_support_phrase(config)}"
+    )
+
+
+def _job_limit_excess(state: ControllerState, job: ManagedJob) -> tuple[LimitExcess, ...]:
+    """What each of *job*'s pods requests beyond its class's per-GPU limits.
+
+    A Job is judged once, as a whole, before it is admitted -- each of its pods
+    is one template, so one verdict covers them all -- and its pods are not
+    judged again one by one (``_try_apply_toleration`` skips a Job's pod): a
+    replacement pod of a running Job refused after a limit tightened would
+    leave its gang short, and the start timeout would stop the whole Job over
+    a pod identical to the ones already running.  Empty when the Job is within
+    its class's limits, or the class bounds nothing.
+    """
+    limits = state.per_gpu_limits.get(job.gpu_class_label or "")
+    if not limits:
+        return ()
+    return per_gpu_limit_excess(job.pod_requests or {}, job.gpus_per_pod, limits)
+
+
+def _job_limit_clause(job: ManagedJob, excess: tuple[LimitExcess, ...]) -> str:
+    """The per-GPU limit, as one clause of a ``JobNotAdmissible`` message."""
+    requested, allowed = _excess_phrases(job.gpus_per_pod, excess)
+    return (
+        f"each of its pods requests {requested}, but gpu-class "
+        f"{_plain(job.gpu_class_label or '')} nodes allow at most {allowed} "
+        f"(lower the pod template's {' and '.join(e.resource for e in excess)}: "
+        f"a limit stands in for an unset request, and init containers count too)"
     )
 
 
@@ -2435,7 +2487,7 @@ async def _refuse_over_per_gpu_limits(
     memory = by_resource.get("memory")
     log.info("%s", kv(
         event="pod.refused", ns=namespace, pod=pod_name, clabel=gpu_class,
-        gpus=gpus, reason="exceeds_per_gpu_limit",
+        gpus=gpus, reason=EXCEEDS_PER_GPU_LIMIT,
         cpu=format_quantity("cpu", cpu.requested) if cpu else None,
         cpu_per_gpu=format_quantity("cpu", cpu.per_gpu) if cpu else None,
         memory=format_quantity("memory", memory.requested) if memory else None,
@@ -3970,6 +4022,9 @@ def _job_view(job, config: Config) -> ManagedJob:
         start_time=getattr(status, "start_time", None) if status is not None else None,
         started_at=_parse_utc_iso(get_job_annotation(job, JOB_STARTED_AT_ANNOTATION)),
         placement=get_pod_node_placement(template) if template is not None else None,
+        # A pod template is not limits-to-requests defaulted the way a Pod is;
+        # get_pod_cpu_memory_requests already lets a limit stand in.
+        pod_requests=get_pod_cpu_memory_requests(template) if template is not None else {},
         problems=tuple(problems),
         annotations=get_job_galends_annotations(job),
         hold=get_job_hold(job),
@@ -4209,12 +4264,19 @@ def _job_problem_clause(job: ManagedJob, problem: str, config: Config) -> str:
     return problem
 
 
-def _job_not_admissible_message(job: ManagedJob, config: Config) -> str:
-    """Why a managed Job cannot be admitted as written (``JobNotAdmissible``)."""
+def _job_not_admissible_message(
+    job: ManagedJob, config: Config, excess: tuple[LimitExcess, ...] = ()
+) -> str:
+    """Why a managed Job cannot be admitted as written (``JobNotAdmissible``):
+    each of its *problems*, and, when *excess* is given, the per-GPU cpu or
+    memory limit its pods exceed (``_job_limit_excess``)."""
     clauses = [_job_problem_clause(job, p, config) for p in job.problems]
+    if excess:
+        clauses.append(_job_limit_clause(job, excess))
     return (
         f"This Job cannot be admitted for GPUs as written: {_joined(clauses)}. "
-        f"It stays suspended until that is fixed.{_support_phrase(config)}"
+        f"It stays suspended until that is fixed; if it looks right, "
+        f"{_support_phrase(config)}"
     )
 
 
@@ -4510,6 +4572,16 @@ async def _admit_job(
     Returns ``False`` when the patch failed (retried shortly).
     """
     attempt = job.admission_attempt if attempt is None else attempt
+    if _job_limit_excess(state, job):
+        # The class's limits tightened since the Job was chosen.  Not
+        # unsuspended; the next pass tells its owner why, and on the lease path
+        # the lease it was granted is cancelled by the caller.
+        log.debug("%s", kv(
+            event="job.not_admissible", ns=job.namespace, job=job.name,
+            reason=EXCEEDS_PER_GPU_LIMIT,
+        ))
+        job.next_attempt_at = _short_retry_at(now)
+        return False
     try:
         admitted = await _patch_job(
             state, config, job,
@@ -5213,17 +5285,24 @@ async def _run_job_admission(
                     f"the annotation to have it admitted."
                 ), now)
             continue
-        if job.problems:
+        # Its pods' cpu and memory against the class's per-GPU limits: judged
+        # here, for the whole Job, because its pods are not judged one by one.
+        # Live state rather than one of the Job's static problems, since the
+        # limits move with the class's nodes; told the same way.
+        excess = _job_limit_excess(state, job)
+        if job.problems or excess:
             job.target_reservation_id = None
             state.remove_ondemand_candidate(job.uid)
             log.debug("%s", kv(
                 event="job.not_admissible", ns=job.namespace, job=job.name,
-                reason=",".join(job.problems),
+                reason=",".join(
+                    job.problems + ((EXCEEDS_PER_GPU_LIMIT,) if excess else ())
+                ),
             ))
             if config.pod_problem_event_enabled:
                 await _tell_job(
                     config, state, job, JOB_NOT_ADMISSIBLE_REASON,
-                    _job_not_admissible_message(job, config), now,
+                    _job_not_admissible_message(job, config, excess), now,
                 )
             continue
         if job.next_attempt_at is not None and now < job.next_attempt_at:
