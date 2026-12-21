@@ -30,3 +30,10 @@ rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "create", "update"]
+  # Job admission (JOB_ADMISSION_ENABLED): the controller watches the Jobs
+  # labelled galends/admission-mode, reads a pod's owner Job, and patches a
+  # Job's spec.suspend together with its admission annotations.  Unused while
+  # the feature is off.
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "watch", "patch"]
