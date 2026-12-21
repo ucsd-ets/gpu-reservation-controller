@@ -645,6 +645,9 @@ All settings are supplied via environment variables.
 | `DEFAULT_MINIMUM_RUNTIME_SECONDS` | no | `0` | Minimum runtime to assume for a pod that carries no usable `galends/minimum-runtime-seconds` annotation, so it can still be JIT-eligible. `0` disables the fallback (such a pod is left Pending, the historical behaviour) |
 | `DEFAULT_USAGE_GROUP` | no | *(absent)* | Usage group to assume for a pod that names none. With `REQUIRED_GROUP_LABEL` set it stands in for the missing **label** — the pod matches that group's reservations on the reserved path exactly as if it carried the label, and a JIT lease for it is created under that group. With the label feature off it stands in for a missing `galends/usage-group` **annotation** (the JIT lease's group only). Unset disables the fallback |
 | `SINGLETON_LEASE_ENABLED` | no | `true` | Hold a `coordination.k8s.io` Lease so a **second** controller instance refuses to run (two would issue duplicate toleration patches). A duplicate-instance guard, not leader election: there is no waiting to take over. Startup aborts (non-zero exit, kubelet backs off and retries) if another live instance holds the lease; if the coordination API is unreachable — e.g. an upgrade whose ClusterRole predates the leases rule — the controller logs a warning and runs unguarded. Set to `false` to disable |
+| `JOB_ADMISSION_ENABLED` | no | `false` | Admit Kubernetes Jobs labelled `galends/admission-mode` as a whole: a suspended Job is unsuspended once one reservation covers every pod it runs at once — an on-demand lease in its name, one of its owner's bookings, or the booking it names — and its pods are then admitted under it. Needs the `batch/jobs` RBAC rule. See **Jobs admitted as a whole** |
+| `JOB_ADMISSION_INTERVAL` | no | `30` | Seconds between Job admission passes (also woken by Job events, reservation changes, GPUs coming free, and a waiting Job's booking opening) |
+| `JOB_START_TIMEOUT_SECONDS` | no | `600` | How long an admitted Job's pods may take to all be bound to nodes before it is suspended again and requeued — and, once started, how long it may run short of a placed pod; `0` = never |
 | `K8S_TLS_STRICT_VERIFY` | no | `true` | OpenSSL strict X.509 verification on the connection to the Kubernetes API server. Python 3.13 enables these checks by default, and they require an Authority Key Identifier extension on the certificates the chain runs through — a cluster PKI built by older tooling may not carry one, and every API call then fails with `CERTIFICATE_VERIFY_FAILED ... Missing Authority Key Identifier` despite a correctly mounted service-account `ca.crt`. Regenerating the apiserver certificate with an AKID is the real fix; `false` is the escape hatch until then, and logs `k8s.tls_relaxed` at WARNING on every startup. **Not** `insecure-skip-tls-verify`: the chain is still verified against the mounted CA, validity dates still apply, and the hostname is still matched |
 | `POD_NAME` | no | *(hostname)* | This pod's name, from the downward API; used as the singleton Lease holder identity. Falls back to `HOSTNAME`, then the system hostname |
 | `POD_NAMESPACE` | no | *(service-account namespace)* | Namespace the singleton Lease is created in, from the downward API. Falls back to the in-cluster service-account namespace, then `default` |
@@ -833,10 +836,12 @@ The controller needs read access to pods across all namespaces, write access
 so it can evict pods whose reservation is cancelled mid-window or whose
 runtime guarantee has elapsed and capacity is needed, `get`/`list` on
 nodes so the preemption sweep can compute physical GPU capacity per class,
-and `get`/`create`/`update` on `coordination.k8s.io` leases for the
-singleton guard that stops a second instance from running.  The lease rule is
-the only optional one: without it the controller logs a warning and runs
-unguarded rather than failing to start.
+`get`/`create`/`update` on `coordination.k8s.io` leases for the
+singleton guard that stops a second instance from running, and — for Job
+admission (`JOB_ADMISSION_ENABLED`) — `get`/`list`/`watch`/`patch` on
+`batch` jobs.  The lease rule is optional (without it the controller logs a
+warning and runs unguarded rather than failing to start), and so is the jobs
+rule while Job admission is off.
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -856,6 +861,9 @@ rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "create", "update"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "watch", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -1012,7 +1020,79 @@ already performs.  Changes take effect on the next snapshot: within
 `QUEUE_PROCESSOR_INTERVAL` (300 s) for the admission guards, and one
 `CAPACITY_CHECK_INTERVAL` (3600 s) for the audit.
 
-### 6 — Admission policy (optional, Kubernetes 1.30+)
+### 6 — Limiting cpu and memory per GPU (optional)
+
+Capacity is counted in GPUs alone, so nothing stops a 1-GPU pod requesting most
+of a node's CPUs or memory — after which the node's other GPUs are free but
+unusable, because no pod needing them fits.  A node can say how much a pod may
+request **per GPU it requests**, and the controller refuses admission to a pod
+asking for more:
+
+```bash
+# At registration, so a replacement node carries it (kubelet flag, or your node pool's labels):
+#   --node-labels=galends/max-cpu-per-gpu=7500m,galends/max-memory-per-gpu=60Gi
+kubectl label node <gpu-node> galends/max-cpu-per-gpu=7500m galends/max-memory-per-gpu=60Gi
+
+# Or as annotations (the same keys), e.g. to tighten one node
+kubectl annotate node <gpu-node> galends/max-cpu-per-gpu=6
+
+# Labels show in a node listing (annotations do not)
+kubectl get nodes -L galends/max-cpu-per-gpu,galends/max-memory-per-gpu
+```
+
+**Semantics.**
+
+- The values are Kubernetes quantities (`8`, `7500m`; `64Gi`, `60G`), per GPU: a
+  2-GPU pod on a `galends/max-cpu-per-gpu=8` class may request 16 CPUs.  Either
+  key may be set alone.  A non-positive or unparseable value is ignored with a
+  `k8s.node_limit_invalid` **WARNING** naming the node.
+- A key set as both a label and an annotation on one node is held to the
+  **smaller** of the two.
+- **A class enforces the strictest value any of its nodes declares**, because a
+  pod admitted under the class can land on any of them.  A node declaring
+  nothing loosens nothing.  Cordoned, terminating and NotReady nodes count, so a
+  flapping node does not move the limit.  When a class's nodes disagree — at
+  startup, or when a node joins, leaves or is relabelled — the controller logs a
+  `node_limits.inconsistent` **WARNING** naming which nodes declare what; the
+  enforced value itself is logged as `node_limits.changed`.  A class whose nodes
+  genuinely differ refuses pods that would have fit its larger nodes: make the
+  nodes agree, or split them into separate GPU classes.
+- A pod's request is summed as kube-scheduler sums it: every container, plus
+  sidecars, against the largest init container (which the scheduler holds for
+  the pod's whole life); a pod-level `spec.resources` request replaces that.  A
+  limit stands in for an unset request.  **RuntimeClass overhead is not
+  counted** — users cannot change it — so leave room for it in the value if you
+  use one.
+- **Refused on every path** — a booking holder, an on-demand pod and a
+  best-effort pod alike — at routing, before any on-demand lease is requested,
+  and once more immediately before the toleration patch.  Its owner gets a
+  `Warning` `ExceedsPerGpuLimit` Event naming the request and the limit
+  (`POD_PROBLEM_EVENT_ENABLED`); the operator gets `pod.refused`.  A refused pod
+  is re-judged at each watch resync (~10 min), so relaxing the limit admits it
+  without recreating it.
+- **A Job admitted as a whole** (`galends/admission-mode`) is judged once,
+  before it is unsuspended: each of its pods is one template, so if one pod is
+  over, the whole Job stays suspended and is told why (`JobNotAdmissible`).
+  Its pods are then not judged one by one, so a replacement pod of a running
+  Job is not refused after a limit tightens.
+- **Admitted pods are never re-judged.**  Tightening a limit does not evict
+  anything already running.  An in-place resize of a running pod
+  (`pods/resize`) is not seen at all; enforce that with a
+  ValidatingAdmissionPolicy if your users have the permission.
+
+**Choosing the value.** Divide what pods can actually use — the node's
+*allocatable* cpu / memory, less what its DaemonSets request — by its GPU count,
+and round down.  A value computed from the node's raw capacity leaves the last
+GPU of a full node unschedulable for want of CPU or memory, with an on-demand
+pod sitting Pending under a charged lease.
+
+**Before the first node snapshot nothing is enforced** (fail-open, like the
+admission guards): the startup seed takes one before the pod watch starts, so
+this is only the case when that LIST fails.  A failed snapshot later keeps the
+limits already in force.  No extra RBAC is needed, and there is no config flag:
+a cluster whose nodes carry neither key behaves exactly as before.
+
+### 7 — Admission policy (optional, Kubernetes 1.30+)
 
 The taint keeps a pod off the reserved GPU nodes until the controller admits it.
 But a taint holds only against pods that lack the toleration, and in a namespace
@@ -1079,6 +1159,8 @@ Pods that should be managed by the controller must:
 1. Run in a namespace whose name matches the **reservation owner's username**.
 2. Carry the label `gpu-class=<label-value>` matching the reserved GPU class.
 3. Request `nvidia.com/gpu` resources in their container spec.
+4. Request no more cpu or memory than their GPU class's nodes allow per GPU,
+   where those nodes declare a limit (see **Limiting cpu and memory per GPU**).
 
 Example pod fragment:
 
@@ -1096,6 +1178,60 @@ spec:
         limits:
           nvidia.com/gpu: "2"
 ```
+
+### Jobs admitted as a whole (`JOB_ADMISSION_ENABLED`)
+
+A Kubernetes Job whose pods must run together can ask to be admitted **as a
+whole** instead of pod by pod: label it `galends/admission-mode` and create it
+suspended.  The controller works out what it needs from its spec — pods at once
+(`min(parallelism, completions)`) × GPUs per pod — and unsuspends it once one
+reservation covers all of it, then admits each of its pods under that
+reservation.  Waiting, blocked and admitted are reported as Events on the Job
+(`kubectl describe job`).
+
+| `galends/admission-mode` | Covered by | Also needs |
+|---|---|---|
+| `on-demand` | one on-demand lease for the whole Job, ranked by the reservation service alongside pending pods (or an open booking of yours that holds it all) | `galends/minimum-runtime-seconds`, a usage group |
+| `reservation` | one of your bookings that holds every pod at once for the Job's duration | `galends/minimum-runtime-seconds` |
+| `reservation-id` | the booking named in `galends/reservation-id`, once it is open | `galends/reservation-id` |
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ddp-train
+  namespace: jsmith
+  labels:
+    galends/admission-mode: reservation
+  annotations:
+    galends/minimum-runtime-seconds: "7200"
+spec:
+  suspend: true              # the controller unsuspends it
+  parallelism: 4
+  completions: 4
+  completionMode: Indexed
+  template:
+    metadata:
+      labels:
+        gpu-class: h100
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: trainer
+          resources:
+            limits:
+              nvidia.com/gpu: "2"   # 4 pods x 2 = 8 GPUs, all at once
+```
+
+If its pods are not all placed on nodes within `JOB_START_TIMEOUT_SECONDS`, the
+Job is suspended again (its pods stopped together, which does not count against
+its `backoffLimit`) and requeued; the same applies, after it started, to running
+short of a pod for that long.  Preempting it, or losing the reservation it runs
+under, suspends the whole Job the same way.  To pause a Job, set
+`galends/admission-hold: "true"` on it (and remove it to resume) rather than
+flipping `suspend` yourself.  Full reference: `docs/POD-ANNOTATIONS.md` §9.  A
+program that creates Jobs on users' behalf, such as the Slurm broker, should also
+read `docs/SLURM-INTEGRATION.md`.
 
 ---
 
@@ -1139,6 +1275,8 @@ gpu-reservation-controller/
 │   ├── SCHEDULING.md         Reservation-app scheduling behaviour reference (shared copy)
 │   ├── POD-ANNOTATIONS.md    Pod-annotation reference for in-pod consumers
 │   │                         (Jupyter/VS Code widgets) reading them via downwardAPI
+│   ├── SLURM-INTEGRATION.md  Guide for a broker that creates Jobs on users'
+│   │                         behalf (the Slurm integration)
 │   └── lifecycle.mmd/.png    Pod lifecycle state diagram (Mermaid + rendered)
 ├── requirements.txt
 ├── requirements-dev.txt

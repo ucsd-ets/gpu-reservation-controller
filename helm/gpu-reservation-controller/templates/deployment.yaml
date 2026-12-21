@@ -142,6 +142,12 @@ spec:
               value: {{ .Values.config.overstayReportEnabled | quote }}
             - name: SINGLETON_LEASE_ENABLED
               value: {{ .Values.config.singletonLeaseEnabled | quote }}
+            - name: JOB_ADMISSION_ENABLED
+              value: {{ .Values.config.jobAdmissionEnabled | quote }}
+            - name: JOB_ADMISSION_INTERVAL
+              value: {{ .Values.config.jobAdmissionInterval | quote }}
+            - name: JOB_START_TIMEOUT_SECONDS
+              value: {{ .Values.config.jobStartTimeoutSeconds | quote }}
             - name: K8S_TLS_STRICT_VERIFY
               value: {{ .Values.config.k8sTlsStrictVerify | quote }}
 

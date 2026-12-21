@@ -339,7 +339,9 @@ the controller's log, wherever ignoring it changes what happens to the pod — s
 demand; whether it *is* depends first on its owner's bookings. The controller
 routes a pod by taking the first of these that applies — unless the pod requests
 no `nvidia.com/gpu` at all, in which case it is ignored by every path and told
-so (`NoGpuRequest`, §5.3):
+so (`NoGpuRequest`, §5.3), or more cpu or memory than its GPU class's nodes
+allow per GPU, in which case it is refused on every path and told so
+(`ExceedsPerGpuLimit`, §5.3):
 
 1. A booking of the owner's for the pod's GPU class (and usage group, where the
    cluster matches by group) that is open now, or opens within
@@ -724,7 +726,7 @@ begins.
 
 ### 5.3 When the pod itself needs fixing
 
-§5.1 and §5.2 report things outside the pod.  These five report the pod: the
+§5.1 and §5.2 report things outside the pod.  These seven report the pod: the
 controller cannot act on it *as written*, and waiting will not change that —
 the pod has to be corrected (usually: fix it and recreate it) or, if it looks
 right, reported to support.
@@ -734,6 +736,7 @@ right, reported to support.
 | `OnDemandLeaseRejected` | The reservation service did not recognise something the pod's on-demand request named: its **usage group** (the usual cause — a mistyped group label or `galends/usage-group` annotation), its user (the pod's namespace) or its GPU class. The Event quotes the service's reason, the user and group that were sent, and where the group came from — the pod's label, its annotation, or the cluster's default when the pod named none. If you hold a booking of this class under a *different* usage group, it says so. |
 | `UnknownGpuClass` | The pod's `gpu-class` label is not a GPU class the reservation service knows, so no reservation can match it and it cannot be admitted on demand. The Event lists the classes that do exist. |
 | `NoGpuRequest` | The pod has a `gpu-class` label but no container requests an `nvidia.com/gpu`, so the controller ignores it: it is not admitted under a reservation or on demand. Set `resources.limits` `nvidia.com/gpu` on the container that needs the GPU and recreate the pod — or drop the `gpu-class` label if it needs none. |
+| `ExceedsPerGpuLimit` | The pod requests more cpu or memory than its GPU class's nodes allow **per GPU it requests**. A cluster may give each GPU a share of its node's CPUs and memory, so that no pod takes so much of a node that the node's other GPUs cannot be used; the share scales with the GPUs a pod requests (a 2-GPU pod may request twice as much). The pod is not admitted under a reservation or on demand. The Event says what the pod requests and what its GPUs allow. Lower the request and recreate the pod: every container counts, including sidecars and init containers (an init container's request is held for the pod's whole life), and a limit counts where no request is set. If the cluster relaxes the limit, a waiting pod goes ahead without being recreated. |
 | `NoReservation` | No reservation matches the pod, and it does not qualify for on-demand admission either, so nothing will ever admit it as it stands. The Event gives every reason — on-demand admission is not enabled on this cluster; or the pod has no (or an invalid) `galends/minimum-runtime-seconds`; or it names no usage group — and names any booking you hold that the pod narrowly misses: the right class under another usage group, or another class. |
 | `AnnotationIgnored` | One of the pod's `galends/*` annotations was invalid, or asks for something this cluster does not offer, and was ignored in a way that changes what happens: the cluster's default minimum runtime is used instead of yours, or the pod is admitted with a guaranteed runtime (charged like any on-demand lease) instead of on a best-effort basis.  A pod that waits for its reservation instead of being admitted now because of one is told in its §5.4 Event instead. |
 | `NoMatchingNode` | The pod's `nodeSelector`, or the required part of its node affinity, rules out every schedulable node of its GPU class — a mistyped host name, a hardware label the class does not have, or a node that is cordoned or down — so it could not start there and no on-demand lease is requested for it. The Event quotes the constraint, and names any other GPU class whose nodes it *does* match, since asking for one class's hardware under another's `gpu-class` label is a common cause. The controller keeps checking on its queue interval (5 minutes by default), so a pod waiting on a cordoned or down node goes ahead once the node is back. |
@@ -1234,3 +1237,105 @@ Two consequences worth designing around:
    summaries — the controller exposes
    `GET /api/forecast/preemption-risk` (bearer-token guarded, see README), but
    that is a cluster-side API, not something an in-pod widget should call.
+
+## 9. Kubernetes Jobs admitted as a whole
+
+Everything above is about one pod.  A Job whose pods must run together — DDP,
+MPI, any gang — is better admitted **as a whole**: started only once every pod
+it runs at once is covered, and stopped together.  Clusters running with
+`JOB_ADMISSION_ENABLED` offer that to any Job that asks.  A program that creates
+Jobs on users' behalf, such as the Slurm broker, should also read
+`SLURM-INTEGRATION.md`.
+
+### 9.1 Asking
+
+Create the Job **suspended** and give it the **label** `galends/admission-mode`:
+
+| Value | The Job starts when … |
+|---|---|
+| `on-demand` | the reservation service grants **one lease covering every pod** — ranked alongside pending pods, all or nothing.  If you hold an open booking that holds the whole Job, it is used instead. |
+| `reservation` | one of your bookings (for the pods' GPU class, and usage group where the cluster matches by group) is open, holds every pod at once, and lasts the Job's duration — counting back-to-back bookings it chains into.  One booking must hold the whole Job. |
+| `reservation-id` | the booking named in `galends/reservation-id` is open and has room.  It must be yours, of the right class, and big enough; it is used however long it has left. |
+
+What the Job needs is **worked out from its spec**, not declared: pods at once
+are `min(parallelism, completions still owed)`, GPUs per pod are the pod
+template's `nvidia.com/gpu` requests (or limits, the usual way to ask for a
+GPU), and the class is the template's `gpu-class` label.  On the Job itself
+(not its pod template):
+
+| Annotation | Meaning |
+|---|---|
+| `galends/minimum-runtime-seconds` | How long the Job runs, wall-clock, in seconds.  Required for `on-demand` (it sizes the lease) and `reservation` (it decides which booking is long enough). |
+| `galends/usage-group` | The usage group an `on-demand` lease is asked under — unless the cluster names groups by a pod label (`REQUIRED_GROUP_LABEL`), which then goes on the pod template. |
+| `galends/reservation-id` | The booking a `reservation-id` Job waits for: `42` or `res-42`. |
+
+Do **not** unsuspend the Job yourself: the label hands that decision to the
+controller, and a Job it finds running without having admitted it is suspended
+again.  To run a Job without the controller, leave the label off.  A Job another
+controller sets `suspend` on — `spec.managedBy`, Kueue's queue label, or an
+owning object such as a JobSet (a CronJob is fine) — is left alone, and told so
+(`JobIgnored`).
+
+**To pause a Job**, set `galends/admission-hold: "true"` on it: it is not
+admitted while that is there, and is suspended if it is running.  Remove the
+annotation to have it admitted again.  Suspending an admitted Job yourself has
+the same effect — the controller puts it on that hold rather than restarting it —
+but unsuspending it does not resume it; removing the annotation does.
+
+### 9.2 What the controller writes on the Job
+
+| Annotation | When | Meaning |
+|---|---|---|
+| `galends/booking-reference` | admitted | `res-<id>` — the reservation the Job and its pods run under (each pod carries it too) |
+| `galends/admitted-at` | admitted | when it was unsuspended (UTC) |
+| `galends/admission-attempt` | admitted | how many times it has been admitted and then suspended again |
+| `galends/started-at` | every pod bound | when the last of its pods was placed on a node (UTC) |
+| `galends/admission-hold` | suspended by something else, or a conflict | `"true"` when something other than the controller suspended it once admitted (it waits on hold rather than restarting); `conflict` when something kept changing its `suspend` against the controller, which then leaves it alone.  Remove it either way to hand the Job back |
+
+The pods themselves get the same annotations as any admitted pod (§2).
+
+### 9.3 Events on the Job
+
+`kubectl describe job <name>` shows why it is waiting, on the same throttle as a
+pod's (§5): a changed status at once, an unchanged one every
+`ONDEMAND_DENIAL_EVENT_REPEAT_MINUTES`.
+
+| Event | Type | Meaning |
+|---|---|---|
+| `JobAdmitted` | Normal | Unsuspended under the reservation named; its pods start now. |
+| `WaitingForReservation` | Normal | Its booking has not opened yet. |
+| `ReservationFull` | Warning | Its booking is open, but your other pods or Jobs hold some of its GPUs. |
+| `ReservationTooSmall` | Warning | No booking of yours (or not the one named) holds every pod at once. |
+| `ReservationTooShort` | Warning | No booking big enough lasts the Job's duration. |
+| `NoReservation` | Warning | You have no booking for the class (and group). |
+| `ReservationUnavailable` | Warning | The booking named cannot be used: not found, not yours, another class or group, ended, or a no-show. |
+| `WaitingForNode` | Normal | Covered, but the free GPUs cannot place every pod at once right now. |
+| `JobDoesNotFit` | Warning | The class's nodes cannot place every pod at once even when idle. |
+| `NoMatchingNode` | Warning | Its node selector or affinity allows none of the class's nodes. |
+| `JobNotAdmissible` | Warning | Something on the Job is missing or invalid, or each of its pods requests more cpu or memory than its GPU class's nodes allow per GPU (the same limit as a pod's `ExceedsPerGpuLimit`, §5.3, judged once for the whole Job before it is unsuspended); the message says what. |
+| `JobSuspended` | Warning | Suspended again — see 9.4. |
+| `JobHeld` | Normal | On hold (`galends/admission-hold`), so not admitted. |
+| `JobIgnored` | Normal | Another controller sets its `suspend`, so this one leaves it alone. |
+| `JobAdmissionConflict` | Warning | Something kept changing its `suspend` against the controller, which has stopped managing it until the hold is removed. |
+| on-demand Events (§5.1–5.3) | | `OnDemandLeaseDenied`, `WaitingForCapacity`, `OnDemandAdmissionPaused`, `UnknownGpuClass`, `OnDemandLeaseRejected`, about the Job's one lease. |
+
+### 9.4 When a Job is suspended again
+
+Suspending is how all of a Job's pods are stopped together.  The Job controller
+deletes them itself, so **it does not count against the Job's `backoffLimit`**,
+and the Job then waits to be admitted again from scratch — so checkpoint (§6).
+
+- **It did not start in time**: its pods were not all placed on nodes within
+  `JOB_START_TIMEOUT_SECONDS` (default 10 minutes).  Pods that run together do
+  nothing useful until all are placed, while each placed one holds its GPUs.
+  It is requeued with a growing backoff.
+- **It was preempted**: it ran past its guarantee and the GPUs were needed —
+  one of its pods chosen as a victim means the whole Job.
+- **It lost its reservation** mid-window (cancelled, or reassigned to someone
+  else) and no other booking of yours could take the whole Job.  Extending the
+  booking moves the Job onto the new one instead, without stopping it.
+- **It ran short of a pod after starting**: one stopped and its replacement
+  could not be placed for `JOB_START_TIMEOUT_SECONDS` — the reservation it ran
+  under had ended, or its GPUs were taken.
+- **It was put on hold** (see 9.1).
+- **It was started without being admitted** (see 9.1).

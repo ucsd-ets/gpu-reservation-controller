@@ -243,6 +243,25 @@ class Config:
     # Level for the HTTP/Kubernetes client libraries (LIBRARY_LOG_LEVEL), whose
     # DEBUG output is raw wire traces.  Can only quieten them below LOG_LEVEL.
     library_log_level: str = "WARNING"
+    # Admit Kubernetes Jobs as a whole: a Job labelled galends/admission-mode
+    # is born suspended, and the controller unsuspends it once every pod it
+    # will run at once is covered -- by one of its owner's bookings, a booking
+    # it names, or a single on-demand lease in its name.  Ships **off**: it
+    # needs the chart's batch/jobs RBAC rule, and with it off such a Job is
+    # left alone (its pods, if it is unsuspended, are routed one by one as
+    # before).
+    job_admission_enabled: bool = False
+    # Seconds between passes of the Job admission loop.  Also woken by any
+    # Job event and by a reservation change, so this bounds how stale a
+    # decision can be, not how fast one is made.  A pass is in-memory except
+    # for the Jobs it admits.
+    job_admission_interval: int = 30
+    # How long an admitted Job's pods may take to all be bound to nodes before
+    # the Job is suspended again (freeing every GPU its pods hold, at no cost
+    # to its backoffLimit) and requeued -- and, once started, how long it may
+    # run short of a placed pod (the recovery timeout).  For Jobs whose pods
+    # run together, a partial start holds GPUs while doing nothing.  0 = never.
+    job_start_timeout_seconds: int = 600
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -342,4 +361,10 @@ class Config:
             display_timezone=_env_tz("EVENT_DISPLAY_TIMEZONE"),
             log_level=_env_log_level("LOG_LEVEL", "INFO"),
             library_log_level=_env_log_level("LIBRARY_LOG_LEVEL", "WARNING"),
+            job_admission_enabled=_env_bool("JOB_ADMISSION_ENABLED", False),
+            job_admission_interval=_env_int("JOB_ADMISSION_INTERVAL", 30),
+            # 0 is the meaningful "off": never suspend a Job for a slow start.
+            job_start_timeout_seconds=_env_int(
+                "JOB_START_TIMEOUT_SECONDS", 600, minimum=0
+            ),
         )

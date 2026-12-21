@@ -164,6 +164,10 @@ NUMERIC_SETTINGS = [
         30,
         True,
     ),
+    # A 0-second pass interval is a busy loop; a 0-second start timeout is the
+    # meaningful "never suspend a Job for starting slowly".
+    ("JOB_ADMISSION_INTERVAL", "job_admission_interval", 30, False),
+    ("JOB_START_TIMEOUT_SECONDS", "job_start_timeout_seconds", 600, True),
 ]
 
 

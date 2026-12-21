@@ -19,9 +19,10 @@ import asyncio
 import logging
 import math
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from typing import Collection, Iterable, Literal, NamedTuple, Optional, Protocol
+from decimal import Decimal
+from typing import Collection, Iterable, Literal, Mapping, NamedTuple, Optional, Protocol
 
 from .log_fields import kv
 from .schemas import ReservationResponse
@@ -261,6 +262,131 @@ def node_counts_by_class(
     return counts
 
 
+# ---------------------------------------------------------------------------
+# Per-GPU cpu / memory limits declared on a class's nodes
+# ---------------------------------------------------------------------------
+
+
+def strictest_per_gpu_limits(
+    nodes: Mapping[str, Mapping[str, Decimal]],
+) -> dict[str, Decimal]:
+    """The per-GPU limits a class enforces, from what each of its nodes declares.
+
+    *nodes* is ``{node_name: {resource: per GPU}}`` -- one node's
+    ``k8s_client.get_node_per_gpu_limits``.  For each resource any node bounds,
+    the smallest value any node declares: the class's nodes may disagree, and a
+    pod admitted under the class can land on any of them, so only the strictest
+    value holds wherever it lands.  A node declaring nothing loosens nothing --
+    it is unbounded, and a pod within the others' limit fits it too.  Pure.
+    """
+    out: dict[str, Decimal] = {}
+    for declared in nodes.values():
+        for resource, per_gpu in declared.items():
+            if resource not in out or per_gpu < out[resource]:
+                out[resource] = per_gpu
+    return out
+
+
+def per_gpu_limits_agree(nodes: Mapping[str, Mapping[str, Decimal]]) -> bool:
+    """Whether every node of a class declares the same per-GPU limits.
+
+    Compared by value, so ``64Gi`` on one node and ``68719476736`` on another
+    agree.  A node declaring a limit the others do not is a disagreement: the
+    class is held to it all the same.  Pure.
+    """
+    return len({tuple(sorted(d.items())) for d in nodes.values()}) <= 1
+
+
+class LimitExcess(NamedTuple):
+    """One resource a pod requests more of than its GPUs allow on its class."""
+
+    resource: str        # "cpu" | "memory"
+    requested: Decimal   # what the pod requests (k8s_client.get_pod_cpu_memory_requests)
+    per_gpu: Decimal     # the class's per-GPU limit
+    allowed: Decimal     # per_gpu x the GPUs the pod requests
+
+
+def per_gpu_limit_excess(
+    requests: Mapping[str, Decimal],
+    gpus: int,
+    limits: Optional[Mapping[str, Decimal]],
+) -> tuple[LimitExcess, ...]:
+    """Every resource *requests* exceeds *gpus* times its per-GPU limit.
+
+    Empty when the pod is within every limit, when its class bounds nothing
+    (*limits* ``None`` or empty -- no data yet is treated the same, so a missing
+    snapshot never refuses a pod), and for a pod requesting no GPUs, which no
+    path admits anyway.  The allowance scales with the GPUs requested: a 2-GPU
+    pod on an 8-CPU-per-GPU class may request 16 CPUs.  A resource the pod does
+    not request counts as zero.  Ordered by resource name, so a message built
+    from it is stable.  Pure.
+    """
+    if gpus < 1 or not limits:
+        return ()
+    excess = []
+    for resource in sorted(limits):
+        per_gpu = limits[resource]
+        allowed = per_gpu * gpus
+        requested = requests.get(resource, Decimal(0))
+        if requested > allowed:
+            excess.append(LimitExcess(resource, requested, per_gpu, allowed))
+    return tuple(excess)
+
+
+# Every memory suffix Kubernetes accepts, largest unit first, binary and decimal
+# interleaved: the first that divides a value exactly is how it was most likely
+# written (64Gi, 64G), where trying one family first would render 64G as
+# 62500000Ki.
+_BYTE_SUFFIXES = tuple(sorted(
+    (
+        ("Ei", 2**60), ("Pi", 2**50), ("Ti", 2**40), ("Gi", 2**30), ("Mi", 2**20),
+        ("Ki", 2**10), ("E", 10**18), ("P", 10**15), ("T", 10**12), ("G", 10**9),
+        ("M", 10**6), ("k", 10**3),
+    ),
+    key=lambda suffix: -suffix[1],
+))
+
+
+def format_quantity(resource: str, qty: Decimal) -> str:
+    """*qty* of *resource* as a person would write it back: ``64Gi``, ``7.5``.
+
+    Memory takes the largest unit that divides it exactly, so ``2 x 64Gi``
+    reads ``128Gi`` rather than ``137438953472`` and ``64G`` stays ``64G``.
+    Anything else is a plain decimal without trailing zeros (``7500m`` of cpu
+    reads ``7.5``).  The single rendering both log lines and Event messages
+    use, so the two agree, and stable for the same value however it was
+    written.  Pure.
+    """
+    if resource == "memory":
+        for suffix, factor in _BYTE_SUFFIXES:
+            if qty >= factor and qty % factor == 0:
+                return f"{qty // factor}{suffix}"
+    return format(qty.normalize(), "f")
+
+
+class PerGpuLimitChange(NamedTuple):
+    """How one class's per-GPU limits moved between two node snapshots.
+
+    Only made for a class whose nodes' declarations changed at all -- a node
+    joined, left, or was relabelled -- so a quiet cluster produces none.
+    """
+
+    gpu_class: str
+    old: dict[str, Decimal]                 # enforced before (strictest_per_gpu_limits)
+    new: dict[str, Decimal]                 # enforced now
+    old_nodes: dict[str, dict[str, Decimal]]  # what each node of the class declared before
+    nodes: dict[str, dict[str, Decimal]]    # what each node of the class declares now
+
+    @property
+    def agrees(self) -> bool:
+        """Whether the class's nodes now declare the same limits."""
+        return per_gpu_limits_agree(self.nodes)
+
+    @property
+    def agreed_before(self) -> bool:
+        return per_gpu_limits_agree(self.old_nodes)
+
+
 class NodeMatcher(Protocol):
     """What per-node accounting needs of a pod's node placement.
 
@@ -396,6 +522,33 @@ def capacity_frees_up(previous: Optional[GpuPod], current: Optional[GpuPod]) -> 
         # A claim resolved: it bound somewhere, or went away.
         return current is None or current.node_name is not None
     return current is None or current.node_name != previous.node_name
+
+
+def gang_slots(
+    free_by_node: dict[str, int], nodes: Iterable[str], gpus_per_pod: int
+) -> int:
+    """How many pods of *gpus_per_pod* GPUs fit on *nodes* at once.
+
+    A pod's GPUs are node-scoped and never split, so a node with ``f`` free
+    holds ``⌊f / g⌋`` of them -- exact for a Job's pods, which are identical.
+    A node absent from *free_by_node* holds none.  Pure.
+    """
+    if gpus_per_pod < 1:
+        return 0
+    return sum(max(0, free_by_node.get(n, 0)) // gpus_per_pod for n in nodes)
+
+
+def gang_slots_lost_to_claims(claim_sizes: Iterable[int], gpus_per_pod: int) -> int:
+    """The most pod slots of *gpus_per_pod* GPUs that claims may take.
+
+    A claim of ``c`` GPUs lands on one node and costs it at most ``⌈c / g⌉``
+    slots (``⌊f/g⌋ − ⌊(f−c)/g⌋ ≤ ⌈c/g⌉``).  Conservative -- it assumes every
+    claim lands where it costs most -- which, as with guard 5's own netting,
+    costs a waiting Job a short retry until the claims bind.  Pure.
+    """
+    if gpus_per_pod < 1:
+        return 0
+    return sum(math.ceil(c / gpus_per_pod) for c in claim_sizes if c > 0)
 
 
 class LockContractError(RuntimeError):
@@ -609,6 +762,12 @@ class QueueEntry:
     # the pod for a booking it would wait for anyway.  Kept when the entry is
     # re-pointed at another reservation: it describes the pod, not the booking.
     ondemand_ineligibility: tuple[str, ...] = ()
+    # The uid of the managed Job this pod belongs to, when it is one: the pod
+    # is then *pinned* to the reservation its Job was admitted under.  It may
+    # spend the GPUs that Job claims there (``ControllerState.available``), is
+    # never re-pointed or re-matched to another reservation, and is told
+    # nothing itself -- its Job is.
+    job_uid: Optional[str] = None
 
 
 @dataclass
@@ -691,10 +850,180 @@ class OnDemandCandidate:
     # the flat 2-5 min denial cadence forever.  Reset on any grant or routine
     # denial.  See main._grant_and_admit and _error_retry_at.
     lease_error_count: int = 0
+    # How many reservations granted for this pod have been given back unused --
+    # a compensating cancel that landed -- or found already cancelled when the
+    # app answered the ask.  Each ask carries its own idempotency key (see
+    # lease_key), because the app answers a replayed key with the reservation it
+    # first created for it, *even once that is cancelled*: a pod admitted under
+    # it would run with no live guarantee, a preemption victim from its first
+    # tick.  In memory, so a restart counts from 0 again; a replay then returns
+    # the cancelled reservation, which moves the count on (main._grant_and_admit).
+    lease_attempt: int = 0
+
+    # Set when this candidate is a managed **Job** asking for one on-demand
+    # lease that covers every pod it runs at once, rather than a pod: the Job's
+    # uid (equal to pod_uid, which then holds the Job's uid; pod_name and
+    # pod_namespace hold its name and namespace).  gpu_requested is then the
+    # whole Job's ask -- pod_count pods of gpus_per_pod GPUs -- and a grant
+    # unsuspends the Job instead of tolerating a pod.  Its Events go on the Job.
+    job_uid: Optional[str] = None
+    pod_count: int = 1
+    gpus_per_pod: int = 0
     # What this pod's owner has already been told is *not* kept here: it lives
     # in ControllerState.pending_status, keyed by pod uid, so the story survives
     # the pod moving off the candidate list (onto the reserved queue, or onto no
     # path at all) and back.
+
+    @property
+    def lease_key(self) -> str:
+        """The idempotency key of this candidate's next ask: the pod UID, then
+        ``<uid>.<n>`` once *n* reservations granted for it have been cancelled.
+
+        The admission dry run's ``pod_uid`` is the same value, as the contract
+        requires.  A Job's key works the same way, over the Job's uid and its
+        persisted admission attempt.
+        """
+        if self.lease_attempt == 0:
+            return self.pod_uid
+        return f"{self.pod_uid}.{self.lease_attempt}"
+
+    @property
+    def involved_kind(self) -> str:
+        """The kind of object this candidate's owner is told on: Pod or Job."""
+        return "Job" if self.job_uid is not None else "Pod"
+
+
+# Why a managed Job cannot be admitted as written -- main._job_view's verdicts,
+# each told to the Job's owner in a JobNotAdmissible Event.
+JOB_PROBLEM_UNKNOWN_MODE = "unknown_mode"
+JOB_PROBLEM_NO_GPU_CLASS = "no_gpu_class"
+JOB_PROBLEM_NO_GPUS = "no_gpu_request"
+JOB_PROBLEM_NO_PODS = "no_pods"
+JOB_PROBLEM_NO_DURATION = "no_duration"
+JOB_PROBLEM_BAD_DURATION = "bad_duration"
+JOB_PROBLEM_NO_RESERVATION_ID = "no_reservation_id"
+JOB_PROBLEM_BAD_RESERVATION_ID = "bad_reservation_id"
+JOB_PROBLEM_NO_GROUP = "no_usage_group"
+JOB_PROBLEM_ON_DEMAND_DISABLED = "on_demand_disabled"
+
+
+@dataclass
+class ManagedJob:
+    """A Kubernetes Job the controller admits as a whole.
+
+    A Job opts in with the ``galends/admission-mode`` label and is born
+    suspended; the controller unsuspends it once every pod it runs at once is
+    covered by one reservation -- a lease in its name, one of its owner's
+    bookings, or the booking it names.  Built by ``main._job_view`` from the
+    Job object, digesting it into the plain fields the planners here need
+    (keeping this module free of Kubernetes shapes, as ``PodRuntimeView``
+    does for pods), and kept in ``ControllerState.jobs`` by uid.
+
+    The fields up to ``annotations`` describe the Job as the API server last
+    reported it.  The rest are the controller's own, in memory, and carried
+    across every refresh by ``ControllerState.upsert_job``.
+    """
+
+    uid: str
+    name: str
+    namespace: str
+    created_at: datetime
+    mode: str                  # the galends/admission-mode label value
+    generation: int            # metadata.generation: orders spec changes
+    suspended: bool
+    finished: bool             # its outcome is settled (k8s_client.job_is_finished)
+    gpu_class_label: Optional[str]  # the pod template's gpu-class label
+    gpus_per_pod: int          # GPUs one pod asks for (k8s_client.get_template_gpu_count)
+    pod_target: int            # pods it runs at once (k8s_client.get_job_pod_target)
+    group_label: Optional[str] = None   # template's REQUIRED_GROUP_LABEL value (or default)
+    usage_group: Optional[str] = None   # group an on-demand lease is asked under
+    usage_group_source: Optional[str] = None
+    min_runtime_seconds: Optional[int] = None  # the Job's wall-clock duration
+    requested_reservation_id: Optional[int] = None  # galends/reservation-id
+    # The reservation the Job was admitted under (its galends/booking-reference),
+    # or None while it waits.  The controller's own record -- written in the
+    # same patch that unsuspends it -- so a restart reads it back.
+    admitted_reservation_id: Optional[int] = None
+    admission_attempt: int = 0
+    start_time: Optional[datetime] = None    # status.startTime: set when unsuspended
+    started_at: Optional[datetime] = None    # galends/started-at: all pods bound
+    placement: Optional[NodeMatcher] = None  # the template's node selector / affinity
+    # What one pod of the Job requests of cpu and memory (requests, else
+    # limits: a pod template is not defaulted), judged against its class's
+    # per-GPU limits before the Job is admitted.  None: not read.
+    pod_requests: Optional[dict[str, Decimal]] = None
+    problems: tuple[str, ...] = ()
+    annotations: Optional[dict[str, str]] = None  # galends/* annotations, for the app
+    # galends/admission-hold: "true" (paused: never unsuspended, suspended if
+    # running), "conflict" (hands off entirely), or None.
+    hold: Optional[str] = None
+    completions: Optional[int] = None   # spec.completions (None: a work queue)
+    succeeded: int = 0                  # status.succeeded
+    resource_version: Optional[str] = None  # what a conditional patch is made against
+    # In memory only.  When the Job is next considered; a pending reservation-
+    # mode Job's chosen booking, which it vouches for against no-show; when the
+    # controller first saw it (so a LIST taken before then cannot be read as
+    # its deletion); since when a started Job has had fewer pods placed than
+    # it runs (the recovery timeout); and when something other than the
+    # controller changed its suspend against it (the conflict give-up).
+    next_attempt_at: Optional[datetime] = None
+    target_reservation_id: Optional[int] = None
+    seen_at: Optional[datetime] = None
+    degraded_since: Optional[datetime] = None
+    fights: list[datetime] = field(default_factory=list)
+
+    @property
+    def total_gpus(self) -> int:
+        """GPUs the Job's pods hold at once: pods × GPUs per pod."""
+        return self.pod_target * self.gpus_per_pod
+
+    @property
+    def admitted(self) -> bool:
+        """Running under the reservation the controller admitted it under."""
+        return (
+            self.admitted_reservation_id is not None
+            and not self.suspended
+            and not self.finished
+        )
+
+    @property
+    def pending(self) -> bool:
+        """Suspended, not admitted, not finished: waiting for the controller."""
+        return self.suspended and self.admitted_reservation_id is None and not self.finished
+
+
+@dataclass
+class HeldJobPod:
+    """A managed Job's pod seen before its Job was admitted, or whose Job's
+    reservation is not active: held -- routed nowhere -- until it is.
+
+    A Job's pods are admitted only under the reservation the Job was admitted
+    under, never one by one, so a pod with nothing to be admitted under waits
+    here rather than becoming an on-demand candidate of its own.  Moved to the
+    reserved queue when its Job is admitted (``main._release_held_job_pods``).
+    """
+
+    pod_uid: str
+    pod_name: str
+    pod_namespace: str
+    gpu_class_label: str
+    gpu_requested: int
+    job_uid: str
+    group_label: Optional[str] = None
+
+
+class JobPlan(NamedTuple):
+    """What ``ControllerState.plan_job_reservation`` concluded for a Job.
+
+    ``action`` is ``admit`` (now, under *reservation*), ``wait`` (for
+    *reservation*, or for room in it) or ``blocked`` (nothing will admit it as
+    it stands; *reservation* is the nearest miss, when there is one).
+    ``reason`` says which, for the Job's Event and the log.
+    """
+
+    action: Literal["admit", "wait", "blocked"]
+    reason: str
+    reservation: Optional[ReservationResponse] = None
 
 
 @dataclass(frozen=True)
@@ -1203,6 +1532,22 @@ class ControllerState:
         # set, or None for removed).  Pruned by each rebuild.
         self._gpu_pod_changes: dict[str, tuple[datetime, Optional[GpuPod]]] = {}
 
+        # Per-GPU cpu / memory limits, from the galends/max-cpu-per-gpu and
+        # galends/max-memory-per-gpu node labels or annotations.
+        # node_per_gpu_limits is what each node of each class declares
+        # (class -> node -> {resource: per GPU}; {} for a node declaring none),
+        # kept so a node joining, leaving or being relabelled is noticed.
+        # per_gpu_limits is what each class enforces -- the strictest any of
+        # its nodes declares -- and only lists a class that bounds something.
+        # A pod requesting more than its GPUs allow is refused admission on
+        # every path (main._refuse_over_per_gpu_limits).  Refreshed each queue
+        # tick and seeded at startup from the node LIST those already take; a
+        # failed snapshot leaves both intact, and a class absent from
+        # per_gpu_limits bounds nothing -- so before the first snapshot every
+        # pod passes (fail-open, like the guards).
+        self.node_per_gpu_limits: dict[str, dict[str, dict[str, Decimal]]] = {}
+        self.per_gpu_limits: dict[str, dict[str, Decimal]] = {}
+
         # No-show tracking:
         # Maps reservation_id → deadline by which a matching pod must appear.
         # Cleared when a pod is matched; moved to noshow_reservation_ids on expiry.
@@ -1288,6 +1633,37 @@ class ControllerState:
         # ``reservation_lock`` (which the grant/admit step still takes briefly).
         self.ondemand_admission_lock: asyncio.Lock = asyncio.Lock()
         self.ondemand_rerun_requested: bool = False
+
+        # Kubernetes Jobs admitted as a whole (galends/admission-mode), keyed by
+        # Job uid: what the Job watch last reported, plus the controller's
+        # in-memory bookkeeping (see ManagedJob).  Seeded by one LIST at startup,
+        # before the pod watch replays every pod, so a managed Job's pods are
+        # never routed as ordinary pods for want of their Job.
+        self.jobs: dict[str, ManagedJob] = {}
+        # Which managed Job each of its admitted pods belongs to: pod uid → Job
+        # uid.  What lets a Job's pods spend the GPUs it claims on its
+        # reservation, and keeps them out of everything that treats a pod as a
+        # unit of work of its own (adoption, merge, per-pod lease teardown).
+        # Added to on admission and by the watch, rebuilt from each tick's
+        # tolerated-pod snapshot (self-healing, as occupancy is).
+        self.pod_jobs: dict[str, str] = {}
+        # Managed Jobs' pods seen with nothing to be admitted under yet, by pod
+        # uid (see HeldJobPod).
+        self.held_job_pods: dict[str, HeldJobPod] = {}
+        # Owner Jobs the pod watch had to read and found not managed: Job uid →
+        # when.  So a pod of an ordinary Job costs one Job read, not one per
+        # watch event.  Overridden by the Job watch, which sees a Job the
+        # moment it takes the label; pruned each queue tick.
+        self.unmanaged_job_uids: dict[str, datetime] = {}
+        # Set by anything that may change what a Job admission pass decides: a
+        # Job event, a reservation change, a pod's GPUs coming free.  The Job
+        # admission loop waits on it, with its interval as the timeout.
+        self.job_wakeup: asyncio.Event = asyncio.Event()
+        # Leases Jobs ran under whose cancel has not landed yet: reservation id
+        # → the cancel reason.  Retried each Job admission pass
+        # (main._drain_job_lease_cancels); in memory, with the lease's natural
+        # expiry as the backstop.
+        self.pending_job_lease_cancels: dict[int, str] = {}
 
     # ------------------------------------------------------------------
     # Lock contract
@@ -1699,6 +2075,7 @@ class ControllerState:
         gpu_requested: int,
         group_label: Optional[str] = None,
         reservation: Optional[ReservationResponse] = None,
+        job_uid: Optional[str] = None,
     ) -> None:
         """Match pod to a reservation and add to the work queue if eligible.
 
@@ -1716,6 +2093,9 @@ class ControllerState:
         REQUIRED_GROUP_LABEL value (ignored when the feature is disabled); it is
         carried on the QueueEntry so reconcile_queue can re-match with the same
         group constraint.
+
+        *job_uid* pins a managed Job's pod to *reservation*, its Job's (see
+        ``QueueEntry.job_uid``).
         """
         if reservation is None:
             reservation = self.find_best_reservation(
@@ -1727,8 +2107,13 @@ class ControllerState:
         # A pod appeared for this reservation — clear its no-show deadline.
         self.noshow_deadlines.pop(reservation.id, None)
 
+        self.held_job_pods.pop(pod_uid, None)
         existing = self.task_queue.get(pod_uid)
-        if existing and existing.reservation.id == reservation.id:
+        if (
+            existing
+            and existing.reservation.id == reservation.id
+            and existing.job_uid == job_uid
+        ):
             return  # already queued for the same reservation
 
         entry = QueueEntry(
@@ -1741,6 +2126,7 @@ class ControllerState:
             next_attempt_at=datetime.now(timezone.utc),
             group_label=group_label,
             ondemand_ineligibility=existing.ondemand_ineligibility if existing else (),
+            job_uid=job_uid,
         )
         self.task_queue[pod_uid] = entry
         log.info("%s", kv(
@@ -1931,6 +2317,22 @@ class ControllerState:
                 entry.reservation = fresh
         for uid in stale_uids:
             entry = self.task_queue.pop(uid)
+            if entry.job_uid is not None:
+                # Pinned to its Job's reservation, which is gone: held until
+                # the Job is admitted again, never re-matched on its own.
+                self.held_job_pods[uid] = HeldJobPod(
+                    pod_uid=uid, pod_name=entry.pod_name,
+                    pod_namespace=entry.pod_namespace,
+                    gpu_class_label=entry.gpu_class_label,
+                    gpu_requested=entry.gpu_requested, job_uid=entry.job_uid,
+                    group_label=entry.group_label,
+                )
+                log.info("%s", kv(
+                    event="pod.queue_dropped", ns=entry.pod_namespace,
+                    pod=entry.pod_name, rid=entry.reservation.id,
+                    reason="job_reservation_gone",
+                ))
+                continue
             new_res = self.find_best_reservation(
                 entry.pod_namespace, entry.gpu_class_label, entry.group_label,
                 entry.gpu_requested,
@@ -2030,6 +2432,317 @@ class ControllerState:
                 event="ondemand.candidate_removed", ns=c.pod_namespace,
                 pod=c.pod_name, poduid=pod_uid,
             ))
+
+    # ------------------------------------------------------------------
+    # Jobs admitted as a whole
+    # ------------------------------------------------------------------
+
+    def upsert_job(self, job: ManagedJob) -> Optional[ManagedJob]:
+        """Record what the API server says *job* is now; return what was known.
+
+        The controller's own in-memory fields carry over from the previous
+        record.  A report of an **older** spec (``metadata.generation`` below
+        the one held) is ignored: the controller upserts the Job its own patch
+        returned, and a watch event already in flight from before that patch
+        would otherwise undo it -- a Job just unsuspended reading as suspended
+        and unadmitted, whose pods would then be held.
+        """
+        previous = self.jobs.get(job.uid)
+        if previous is not None:
+            if job.generation < previous.generation:
+                return previous
+            job.next_attempt_at = previous.next_attempt_at
+            job.target_reservation_id = previous.target_reservation_id
+            job.seen_at = previous.seen_at
+            job.degraded_since = previous.degraded_since
+            job.fights = previous.fights
+        elif job.seen_at is None:
+            job.seen_at = datetime.now(timezone.utc)
+        self.jobs[job.uid] = job
+        return previous
+
+    def forget_job(self, job_uid: str) -> Optional[ManagedJob]:
+        """Drop a deleted Job, and any of its pods held for it."""
+        job = self.jobs.pop(job_uid, None)
+        for uid in [u for u, h in self.held_job_pods.items() if h.job_uid == job_uid]:
+            del self.held_job_pods[uid]
+        return job
+
+    def managed_job(self, job_uid: Optional[str]) -> Optional[ManagedJob]:
+        """The Job *job_uid* if the controller manages its pods, else ``None``.
+
+        A Job on a ``conflict`` hold is known but hands off: whatever else sets
+        its ``suspend`` runs it, so its pods are ordinary pods -- routed, leased
+        and torn down one by one -- rather than held for a Job admission that
+        will not come.
+        """
+        job = self.jobs.get(job_uid) if job_uid else None
+        if job is None or job.hold == "conflict":
+            return None
+        return job
+
+    def job_of_pod(self, pod_uid: str) -> Optional[ManagedJob]:
+        """The managed Job an admitted pod belongs to, or ``None``."""
+        return self.managed_job(self.pod_jobs.get(pod_uid))
+
+    def job_gpus_on(self, job_uid: str, reservation_id: int) -> int:
+        """GPUs the Job's admitted pods occupy on *reservation_id*."""
+        return sum(
+            g for uid, g in self.occupancy.get(reservation_id, {}).items()
+            if self.pod_jobs.get(uid) == job_uid
+        )
+
+    def job_record_mismatch(
+        self, job: ManagedJob, r: ReservationResponse
+    ) -> Optional[str]:
+        """Why *job*'s admission record may not name *r*, or ``None`` if it may.
+
+        ``not_yours``, ``not_a_booking`` (a best-effort stub), ``wrong_class``
+        or ``wrong_group``: the checks a reservation the controller could have
+        admitted the Job under passes.  See ``job_record_check``.
+        """
+        if r.user is None or r.user.username != job.namespace:
+            return "not_yours"
+        if r.kind not in ("booking", "on_demand"):
+            return "not_a_booking"
+        if self._effective_label(r) != job.gpu_class_label:
+            return "wrong_class"
+        if not self._group_ok(r, job.group_label):
+            return "wrong_group"
+        return None
+
+    def job_record_check(
+        self, job: ManagedJob
+    ) -> tuple[Optional[ReservationResponse], Optional[str]]:
+        """The reservation *job*'s admission record names, if the controller
+        may act on it: ``(reservation, None)``.
+
+        The record -- ``galends/booking-reference`` on the Job -- is what the
+        controller wrote when it admitted the Job, and what it reads back after
+        a restart.  But it is an annotation, which the Job's owner can write as
+        freely as the controller can.  So it is honoured only for a reservation
+        the controller could have admitted the Job under: the Job's owner's, a
+        booking or an on-demand lease, of the Job's GPU class and, under
+        ``REQUIRED_GROUP_LABEL``, its usage group.  A record naming anything
+        else admits no pod under it, claims none of its GPUs, vouches for it
+        against no-show, and gets no lease cancelled: ``(None, reason)``
+        (``job_record_mismatch``).  ``(None, None)`` when there is no record, or
+        the reservation it names is not active (or not known yet) -- which is
+        no evidence of anything.
+        """
+        rid = job.admitted_reservation_id
+        if rid is None:
+            return None, None
+        r = next(
+            (x for x in self.reservations if x.id == rid and x.status == "active"),
+            None,
+        )
+        if r is None:
+            return None, None
+        mismatch = self.job_record_mismatch(job, r)
+        if mismatch is not None:
+            return None, mismatch
+        return r, None
+
+    def job_record_reservation(self, job: ManagedJob) -> Optional[ReservationResponse]:
+        """The active reservation *job*'s record names and may name, or ``None``
+        (``job_record_check``)."""
+        return self.job_record_check(job)[0]
+
+    def job_claim(self, job: ManagedJob) -> int:
+        """GPUs an admitted Job holds on its reservation beyond what its pods
+        occupy: its pods not yet admitted, or being replaced.
+
+        The claim is what keeps a Job's whole ask whole between unsuspending
+        it and admitting its last pod -- without it, a second Job (or its
+        owner's notebook) passes the same "8 GPUs free" check before the first
+        Job has any pods, both start, and two gangs split one booking 4+4 and
+        deadlock.  It shrinks as the Job's completions are met
+        (``pod_target``) and ends when the Job finishes or is suspended.  A Job
+        whose record names a reservation it may not (``job_record_check``)
+        claims nothing.
+        """
+        if not job.admitted:
+            return 0
+        r = self.job_record_reservation(job)
+        if r is None:
+            return 0
+        return max(0, job.total_gpus - self.job_gpus_on(job.uid, r.id))
+
+    def job_claims_on(
+        self, reservation_id: int, *, exclude_job: Optional[str] = None
+    ) -> int:
+        """GPUs admitted Jobs claim on *reservation_id* (see ``job_claim``),
+        except *exclude_job*'s own."""
+        return sum(
+            self.job_claim(j)
+            for j in self.jobs.values()
+            if j.admitted_reservation_id == reservation_id and j.uid != exclude_job
+        )
+
+    def job_vouched_reservation_ids(self) -> list[int]:
+        """Reservations a managed Job vouches for against no-show.
+
+        An admitted Job's, whose pods may not all be admitted yet (if its record
+        may name it: ``job_record_check``); and the booking a pending
+        reservation-mode Job has chosen and is waiting for --
+        held suspended, perhaps by the controller's own check that its pods
+        would fit, while its owner has done everything asked of them.  Without
+        this a booking could be cancelled as a no-show from under a Job that
+        was sitting ready.
+        """
+        ids: list[int] = []
+        for job in self.jobs.values():
+            if job.admitted:
+                r = self.job_record_reservation(job)
+                if r is not None:
+                    ids.append(r.id)
+            elif job.pending and job.target_reservation_id is not None:
+                ids.append(job.target_reservation_id)
+        return ids
+
+    def plan_job_reservation(
+        self, job: ManagedJob, now: datetime, *, mode: Optional[str] = None
+    ) -> JobPlan:
+        """Decide whether a pending Job can be admitted under a booking now.
+
+        ``reservation-id`` mode: the booking the Job names, which must be the
+        Job's owner's, of its GPU class (and usage group, under
+        ``REQUIRED_GROUP_LABEL``), live, and big enough for every pod the Job
+        runs at once.  It is admitted once that booking is open with room, for
+        however long it has left -- the owner chose it.
+
+        ``reservation`` mode: any booking of the owner's that *accommodates* the
+        Job -- big enough, and open (or opening) for at least the Job's
+        duration, counting the back-to-back bookings its guarantee chains into.
+        Among those open now with room, the one whose guarantee lasts longest;
+        otherwise the soonest to open, or to have room, is waited for.
+
+        "Room" is ``available`` for this Job: net of what other admitted Jobs
+        claim on the booking, but not of its own claim.  *mode* overrides the
+        Job's own: an ``on-demand`` Job asks what ``reservation`` mode would do,
+        since a booking that takes it whole beats a lease.  Pure.
+        """
+        total = job.total_gpus
+        if (mode or job.mode) == "reservation-id":
+            rid = job.requested_reservation_id
+            r = next((x for x in self.reservations if x.id == rid), None)
+            if r is None:
+                return JobPlan("blocked", "not_found")
+            if r.user is None or r.user.username != job.namespace:
+                # Nothing about another user's booking is passed on.
+                return JobPlan("blocked", "not_yours")
+            if r.kind != "booking":
+                return JobPlan("blocked", "not_a_booking", r)
+            if self._effective_label(r) != job.gpu_class_label:
+                return JobPlan("blocked", "wrong_class", r)
+            if not self._group_ok(r, job.group_label):
+                return JobPlan("blocked", "wrong_group", r)
+            if r.id in self.noshow_reservation_ids:
+                return JobPlan("blocked", "noshow", r)
+            if slot_end(r) <= now:
+                return JobPlan("blocked", "ended", r)
+            if r.gpu_count < total:
+                return JobPlan("blocked", "too_small", r)
+            if slot_start(r) > now:
+                return JobPlan("wait", "not_open", r)
+            if self.available(r, job_uid=job.uid) < total:
+                return JobPlan("wait", "full", r)
+            return JobPlan("admit", "open", r)
+
+        duration = timedelta(seconds=job.min_runtime_seconds or 0)
+        mine = [
+            r for r in self.reservations
+            if r.kind == "booking"
+            and r.user is not None
+            and r.user.username == job.namespace
+            and self._effective_label(r) == job.gpu_class_label
+            and self._group_ok(r, job.group_label)
+            and slot_end(r) > now
+            and r.id not in self.noshow_reservation_ids
+        ]
+        if not mine:
+            return JobPlan("blocked", "no_reservation")
+        big = [r for r in mine if r.gpu_count >= total]
+        if not big:
+            return JobPlan(
+                "blocked", "too_small",
+                max(mine, key=lambda r: (r.gpu_count, slot_end(r), r.id)),
+            )
+
+        def runway(r: ReservationResponse) -> timedelta:
+            return self.compute_guaranteed_until(now, r) - max(now, slot_start(r))
+
+        long_enough = [r for r in big if runway(r) >= duration]
+        if not long_enough:
+            return JobPlan(
+                "blocked", "too_short", max(big, key=lambda r: (runway(r), r.id)),
+            )
+        room = [
+            r for r in long_enough
+            if slot_start(r) <= now and self.available(r, job_uid=job.uid) >= total
+        ]
+        if room:
+            return JobPlan(
+                "admit", "open",
+                max(room, key=lambda r: (self.compute_guaranteed_until(now, r), r.id)),
+            )
+        soonest = min(long_enough, key=lambda r: (slot_start(r), r.id))
+        if slot_start(soonest) <= now:
+            return JobPlan("wait", "full", soonest)
+        return JobPlan("wait", "not_open", soonest)
+
+    def node_claim_sizes(
+        self,
+        gpu_class: str,
+        allowed: Optional[frozenset[str]],
+        *,
+        exclude_uid: Optional[str] = None,
+    ) -> list[int]:
+        """The GPU counts of the claims ``node_claims`` sums, one per claim.
+
+        A Job's pods are measured in whole pod slots, and a claim costs a slot
+        count that depends on its own size (``gang_slots_lost_to_claims``), so
+        the sum alone is not enough.
+
+        An admitted Job's pods that do not exist yet -- between unsuspending it
+        and the Job controller creating them, or while one is being replaced
+        -- are claims too, one per missing pod, against the nodes the Job's
+        template allows.  Otherwise two Jobs could be unsuspended onto the same
+        opening in one pass, neither having a pod for the other to see.
+        """
+        class_nodes = self.node_free_by_node_class.get(gpu_class)
+
+        def overlaps(placement: Optional[NodeMatcher]) -> bool:
+            theirs = placement_nodes(placement, class_nodes, self.node_labels)
+            if theirs is not None and allowed is not None:
+                return bool(theirs & allowed)
+            if theirs is not None:
+                return bool(theirs)
+            if allowed is not None:
+                return bool(allowed)
+            return True
+
+        sizes: list[int] = []
+        present: dict[str, int] = {}
+        for uid, p in self.gpu_pods.items():
+            job_uid = self.pod_jobs.get(uid)
+            if job_uid is not None:
+                present[job_uid] = present.get(job_uid, 0) + 1
+            if uid == exclude_uid or p.node_name is not None or p.gpu_class != gpu_class:
+                continue
+            if overlaps(p.placement):
+                sizes.append(p.gpu_count)
+        for job in self.jobs.values():
+            if not job.admitted or job.gpu_class_label != gpu_class or job.uid == exclude_uid:
+                continue
+            if self.job_record_reservation(job) is None:
+                # Its pods would be held, not admitted: they take no node.
+                continue
+            missing = job.pod_target - present.get(job.uid, 0)
+            if missing > 0 and job.gpus_per_pod > 0 and overlaps(job.placement):
+                sizes.extend([job.gpus_per_pod] * missing)
+        return sizes
 
     def peak_committed_gpus(
         self, label: str, start: datetime, end: datetime
@@ -2195,7 +2908,8 @@ class ControllerState:
         pod by mistake costs one early restatement, never a missed one.
         """
         for uid in list(self.pending_status):
-            if uid in self.ondemand_candidates or uid in self.task_queue:
+            # A managed Job is tracked as long as it is known (keyed by its uid).
+            if uid in self.ondemand_candidates or uid in self.task_queue or uid in self.jobs:
                 continue
             if all(told.at < cutoff for told in self.pending_status[uid].values()):
                 del self.pending_status[uid]
@@ -2205,20 +2919,34 @@ class ControllerState:
     # ------------------------------------------------------------------
 
     def available(
-        self, reservation: ReservationResponse, exclude_uid: Optional[str] = None
+        self,
+        reservation: ReservationResponse,
+        exclude_uid: Optional[str] = None,
+        *,
+        job_uid: Optional[str] = None,
+        net_of_job_claims: bool = True,
     ) -> int:
         """Return the GPUs still free on *reservation*, across all kinds.
 
         Counts every pod recorded against *reservation* in the unified occupancy
         map.  *exclude_uid* omits one pod (the one being evaluated) so a retry
         does not count itself.
+
+        Also net of what admitted Jobs claim on it but have no pod occupying
+        yet (``job_claim``) -- except *job_uid*'s own claim, which that Job's
+        pods are admitted against.  ``net_of_job_claims=False`` gives the GPUs
+        nothing occupies at all, which is what a booking boundary needs freed:
+        a Job's pods not yet running still need their GPUs.
         """
         used = sum(
             g
             for uid, g in self.occupancy.get(reservation.id, {}).items()
             if uid != exclude_uid
         )
-        return max(0, reservation.gpu_count - used)
+        free = reservation.gpu_count - used
+        if net_of_job_claims and self.jobs:
+            free -= self.job_claims_on(reservation.id, exclude_job=job_uid)
+        return max(0, free)
 
     def reservation_holders(
         self, reservation_id: int, namespace: str, exclude_uid: Optional[str] = None
@@ -2488,6 +3216,43 @@ class ControllerState:
         self.node_free_by_node_class = free
         self.node_free_by_class = largest_node_free_by_class(free)
 
+    def install_per_gpu_limits(
+        self, declared: Mapping[str, Mapping[str, Mapping[str, Decimal]]],
+    ) -> list[PerGpuLimitChange]:
+        """Adopt the per-GPU limits one good node snapshot declared.
+
+        *declared* is ``{gpu_class: {node_name: {resource: per GPU}}}``, every
+        node of every class included (``snapshot_node_gpu_inventory``'s
+        ``limits_out``).  Replaces ``node_per_gpu_limits`` and
+        ``per_gpu_limits`` wholesale, and returns a change for each class whose
+        nodes' declarations differ from the last snapshot's, sorted by class --
+        on the first call, every class with a node declaring anything.  Called
+        only with a snapshot that succeeded.
+        """
+        new = {
+            gpu_class: {node: dict(limits) for node, limits in nodes.items()}
+            for gpu_class, nodes in declared.items()
+        }
+        old = self.node_per_gpu_limits
+        changed = [
+            PerGpuLimitChange(
+                gpu_class=gpu_class,
+                old=strictest_per_gpu_limits(old.get(gpu_class, {})),
+                new=strictest_per_gpu_limits(new.get(gpu_class, {})),
+                old_nodes=old.get(gpu_class, {}),
+                nodes=new.get(gpu_class, {}),
+            )
+            for gpu_class in sorted(set(old) | set(new))
+            if old.get(gpu_class, {}) != new.get(gpu_class, {})
+        ]
+        self.node_per_gpu_limits = new
+        self.per_gpu_limits = {
+            gpu_class: limits
+            for gpu_class, nodes in new.items()
+            if (limits := strictest_per_gpu_limits(nodes))
+        }
+        return changed
+
     def rebuild_gpu_pods(self, pods: dict[str, GpuPod], taken_at: datetime) -> None:
         """Replace ``gpu_pods`` with a snapshot's records, keeping later changes.
 
@@ -2567,23 +3332,7 @@ class ControllerState:
         (``main._retry_node_fit_holds``).  A claim allowing no node of the class
         can never bind there and counts against nothing.
         """
-        class_nodes = self.node_free_by_node_class.get(gpu_class)
-        total = 0
-        for uid, p in self.gpu_pods.items():
-            if uid == exclude_uid or p.node_name is not None or p.gpu_class != gpu_class:
-                continue
-            theirs = placement_nodes(p.placement, class_nodes, self.node_labels)
-            if theirs is not None and allowed is not None:
-                overlaps = bool(theirs & allowed)
-            elif theirs is not None:
-                overlaps = bool(theirs)
-            elif allowed is not None:
-                overlaps = bool(allowed)
-            else:
-                overlaps = True
-            if overlaps:
-                total += p.gpu_count
-        return total
+        return sum(self.node_claim_sizes(gpu_class, allowed, exclude_uid=exclude_uid))
 
     def reconcile_occupancy(self, placements: list[tuple[int, str, int]]) -> None:
         """Rebuild the occupancy map from a live cluster snapshot.
@@ -2685,6 +3434,10 @@ class ControllerState:
                 or p.gpu_count <= 0
             ):
                 continue
+            # A managed Job's pods run under its reservation together:
+            # re-linking them one by one would split a gang across bookings.
+            if self.job_of_pod(p.uid) is not None:
+                continue
             if not self._past_guarantee(p, now):
                 continue
             res = self.find_open_booking_for(
@@ -2699,6 +3452,85 @@ class ControllerState:
                 continue
             assignments.append((p, res))
             extra_used[res.id] = extra_used.get(res.id, 0) + p.gpu_count
+        return assignments
+
+    def collapse_job_candidates(
+        self, need: "BoundaryPreemptionNeed"
+    ) -> "BoundaryPreemptionNeed":
+        """*need* with each managed Job's candidate pods folded into one.
+
+        A Job is preempted as a whole (its pods are suspended together), so it
+        is offered as one candidate holding all its eligible pods' GPUs -- uid
+        the Job's, name the Job's -- and selection weighs what stopping it
+        really frees.  Offered pod by pod, a 1-GPU shortfall could pick one of
+        its pods and stop all eight.  Pure.
+        """
+        by_class: dict[str, list[PodRuntimeView]] = {}
+        for gpu_class, candidates in need.candidates_by_class.items():
+            kept: list[PodRuntimeView] = []
+            groups: dict[str, list[PodRuntimeView]] = {}
+            for p in candidates:
+                job = self.job_of_pod(p.uid)
+                if job is None:
+                    kept.append(p)
+                else:
+                    groups.setdefault(job.uid, []).append(p)
+            for job_uid, members in groups.items():
+                kept.append(replace(
+                    members[0], uid=job_uid, name=self.jobs[job_uid].name,
+                    gpu_count=sum(m.gpu_count for m in members),
+                ))
+            by_class[gpu_class] = kept
+        return replace(need, candidates_by_class=by_class)
+
+    def plan_job_adoptions(
+        self,
+        pods: list[PodRuntimeView],
+        now: datetime,
+        *,
+        reservation_ids: Optional[Collection[int]] = None,
+    ) -> list[tuple[ManagedJob, ReservationResponse, list[PodRuntimeView]]]:
+        """Plan re-links of whole managed Jobs onto an open booking of their owner's.
+
+        ``plan_pod_adoptions`` for a Job: its pods run under one reservation and
+        move together, or not at all -- re-linking them one by one could split
+        a gang across bookings.  A Job is rescued when its reservation is in
+        *reservation_ids* (the cancellation path: typically superseded by
+        Extend, the new booking arriving in the same reconcile), or, with
+        *reservation_ids* ``None``, when its pods are past their runtime
+        guarantee (the overstay path).  The target is a booking of the Job's
+        owner, class and usage group, open now, with room for the whole Job
+        (``find_open_booking_for`` at the Job's total), net of what earlier
+        plans in this pass took.  Pure.
+        """
+        assignments: list[tuple[ManagedJob, ReservationResponse, list[PodRuntimeView]]] = []
+        extra_used: dict[int, int] = {}
+        for job in self.jobs.values():
+            if not job.admitted or job.admitted_reservation_id is None:
+                continue
+            gang = [
+                p for p in pods
+                if self.pod_jobs.get(p.uid) == job.uid
+                and p.reservation_id == job.admitted_reservation_id
+                and not p.terminating
+            ]
+            if reservation_ids is not None:
+                if job.admitted_reservation_id not in reservation_ids:
+                    continue
+            elif not gang or not all(self._past_guarantee(p, now) for p in gang):
+                continue
+            target = self.find_open_booking_for(
+                job.namespace,
+                job.gpu_class_label or "",
+                now,
+                job.total_gpus,
+                extra_used=extra_used,
+                group_label=job.group_label,
+            )
+            if target is None or target.id == job.admitted_reservation_id:
+                continue
+            assignments.append((job, target, gang))
+            extra_used[target.id] = extra_used.get(target.id, 0) + job.total_gpus
         return assignments
 
     def plan_ondemand_merges(
@@ -2751,6 +3583,11 @@ class ControllerState:
                 or p.terminating
                 or p.gpu_count <= 0
             ):
+                continue
+            # A managed Job's lease covers all its pods and is retired with
+            # the Job, not pod by pod -- merging one pod and cancelling the
+            # lease would strand the rest.
+            if self.job_of_pod(p.uid) is not None:
                 continue
             current = next(
                 (r for r in self.reservations if r.id == p.reservation_id), None
@@ -2821,7 +3658,11 @@ class ControllerState:
                     reason="no_resolvable_class_label",
                 ))
                 continue
-            need = max(0, self.available(r) - chained_gpus.get(r.id, 0))
+            need = max(
+                0,
+                self.available(r, net_of_job_claims=False)
+                - chained_gpus.get(r.id, 0),
+            )
             if need:
                 demand[label] = demand.get(label, 0) + need
         return demand

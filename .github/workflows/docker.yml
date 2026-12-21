@@ -87,6 +87,10 @@ jobs:
           # The defect rank 11 was about: an unqualified repository silently
           # becoming a docker.io/library reference.
           grep -q 'image: "ghcr.io/' /tmp/rendered-defaults.yaml
+          # Job admission's switch is wired, and the RBAC it needs ships with
+          # it, so turning it on is a values change and nothing more.
+          grep -q 'name: JOB_ADMISSION_ENABLED' /tmp/rendered-defaults.yaml
+          grep -q 'resources: \["jobs"\]' /tmp/rendered-defaults.yaml
 
       # The optional blocks are empty by default, so the render above proves
       # nothing about them. imagePullSecrets in particular is new and is exactly
