@@ -168,6 +168,7 @@ follow this grammar and are not expected to.
 | `ns` | string | Kubernetes namespace |
 | `pod` | string | Kubernetes pod name |
 | `node` | string | Kubernetes node name |
+| `job` | string | Kubernetes Job name (controller: a Job admitted as a whole, `galends/admission-mode`) |
 
 ### Outcome
 
@@ -186,6 +187,8 @@ follow this grammar and are not expected to.
 | `direction` | `offer` \| `request` | which side proposed a GPU loan, and therefore which side approves it |
 | `forced` | bool | whether an administrator overrode a GPU-loan accommodation check, leaving a group over its resulting limit (emitted only when they did) |
 | `best_effort` | bool | whether an admission is best-effort — no runtime guarantee, zero SU (emitted only when it is) |
+| `suspend` | bool | the `spec.suspend` a Job patch sets — `false` admits the Job, `true` stops all its pods |
+| `attempt` | int | a Job's admission attempt: how many times it was admitted and then suspended again (start timeout, preemption, a lost reservation); also what keys each on-demand lease asked for it |
 | `banner` | bool | whether an effective-date shift announces itself on screen; `false` means this line is the only record of it |
 
 `reason` enums by event: `auth.login_failed` → `no_such_user`, `inactive`,
@@ -200,6 +203,12 @@ follow this grammar and are not expected to.
 `db.migrated` → `fresh`, `adopted_existing`, `upgraded` ·
 `reservation.cancelled` → `no-show`, `controller-revoked`, `pod-terminated`,
 `superseded` · `overstay.recorded` → `pod-terminated`, `preempted`, `deleted` ·
+`job.suspended` → `not_admitted`, `start_timeout`, `recovery_timeout`,
+`held`, `suspended_outside`, `preempted`, `reservation_lost` · `job.held` →
+`no_gang_fit`, `never_fits` · `job.pod_held` → `job_not_admitted`,
+`reservation_gone`, `record_invalid` · `job.record_invalid` → `not_yours`,
+`not_a_booking`, `wrong_class`, `wrong_group` · `job.ignored` → `managed_by`,
+`kueue`, `owned` · `job.forgotten` → `deleted`, `unlabelled` ·
 `k8s.event` → `RuntimeGuaranteed`, `Preempted`, `ReservationCancelled`,
 `ReservationReassigned`, `OverstayRelinked`, `ReservationRelinked`.
 
@@ -239,6 +248,10 @@ follow this grammar and are not expected to.
 | `app_gpus` / `phys_gpus` | int | capacity-audit counts |
 | `node_free` | int | largest single-node free GPUs for a class |
 | `claimed` | int | GPUs claimed by pods already admitted but not yet bound to a node, on nodes the ask could use, netted off `node_free` (emitted only when non-zero) |
+| `gpus_per_pod` | int | GPUs one pod of a Job asks for (its pod template's `nvidia.com/gpu` requests, else limits) |
+| `job_pods` | int | pods a Job runs at once — its parallelism, capped by the completions it still owes — or, where a line counts them, the Job's pods it is about |
+| `slots` | int | pods of a Job's size that the free GPUs on the nodes it may use hold at once, net of claims (a Job's guard 5) |
+| `bound` | int | a Job's pods bound to a node |
 | `demand` | int | GPUs demanded at a boundary, per class |
 | `committed` | int | peak GPUs a class's reservations commit, placed or not, over a window (on-demand guard 4) |
 | `overstay_gpus` | int | GPUs of a class held by pods past their runtime guarantee — overstayers and best-effort pods — on nodes the inventory counts; what reclaim could free (guard 3's activation) |
@@ -338,7 +351,7 @@ both sides, whereas everywhere else an absent value means "not known".
 |---|---|---|
 | `name` | string | human-readable name of the entity `event=` names (group, cohort, class, date range, service key, …) |
 | `source` | string | which subsystem drove a mutation (`sicad` on roster-driven user/membership changes) |
-| `mode` | string | which variant of an operation ran (`kubeconfig` \| `in_cluster` for k8s auth; `seed` \| `resume` for a watch open; `created` \| `reacquired` \| `takeover` \| `renewed` for a singleton-lease write) |
+| `mode` | string | which variant of an operation ran (`kubeconfig` \| `in_cluster` for k8s auth; `seed` \| `resume` for a watch open; `created` \| `reacquired` \| `takeover` \| `renewed` for a singleton-lease write; `on-demand` \| `reservation` \| `reservation-id` for how a Job asked to be admitted) |
 | `section` | string | which part of a multi-part operation a line reports (config import/export) |
 | `guard` | int | which JIT admission guard held a candidate (1, 3, 4, 5) |
 | `annotation` | string | the annotation key a value was read from, on a parse failure |

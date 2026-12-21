@@ -309,6 +309,25 @@ config:
   # not tunables, so they are deliberately not exposed here.
   singletonLeaseEnabled: true
 
+  # Admit Kubernetes Jobs as a whole.  A Job labelled galends/admission-mode
+  # (on-demand | reservation | reservation-id) and created suspended is
+  # unsuspended once every pod it runs at once is covered by one reservation:
+  # a single on-demand lease in its name, one of its owner's bookings that
+  # holds the whole Job, or the booking it names in galends/reservation-id.
+  # Each of its pods is then admitted under that reservation as usual.  Off by
+  # default; needs the batch/jobs rule in this chart's ClusterRole.  With it
+  # off, such a Job is left alone and its pods are routed one by one.
+  jobAdmissionEnabled: false
+  # Seconds between Job admission passes; a pass also runs on any Job event, a
+  # reservation change, or a pod's GPUs coming free, and when a waiting Job's
+  # booking opens.
+  jobAdmissionInterval: 30
+  # How long an admitted Job's pods may take to all be bound to nodes before the
+  # Job is suspended again (freeing every GPU its pods hold, at no cost to its
+  # backoffLimit) and requeued with a growing backoff -- and, once started, how
+  # long it may run short of a placed pod.  0 = never.
+  jobStartTimeoutSeconds: 600
+
   # OpenSSL strict X.509 verification on the connection to the Kubernetes API
   # server.  Python 3.13 turns these checks on by default, and they require an
   # Authority Key Identifier extension on the certificates the chain runs

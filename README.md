@@ -645,6 +645,9 @@ All settings are supplied via environment variables.
 | `DEFAULT_MINIMUM_RUNTIME_SECONDS` | no | `0` | Minimum runtime to assume for a pod that carries no usable `galends/minimum-runtime-seconds` annotation, so it can still be JIT-eligible. `0` disables the fallback (such a pod is left Pending, the historical behaviour) |
 | `DEFAULT_USAGE_GROUP` | no | *(absent)* | Usage group to assume for a pod that names none. With `REQUIRED_GROUP_LABEL` set it stands in for the missing **label** — the pod matches that group's reservations on the reserved path exactly as if it carried the label, and a JIT lease for it is created under that group. With the label feature off it stands in for a missing `galends/usage-group` **annotation** (the JIT lease's group only). Unset disables the fallback |
 | `SINGLETON_LEASE_ENABLED` | no | `true` | Hold a `coordination.k8s.io` Lease so a **second** controller instance refuses to run (two would issue duplicate toleration patches). A duplicate-instance guard, not leader election: there is no waiting to take over. Startup aborts (non-zero exit, kubelet backs off and retries) if another live instance holds the lease; if the coordination API is unreachable — e.g. an upgrade whose ClusterRole predates the leases rule — the controller logs a warning and runs unguarded. Set to `false` to disable |
+| `JOB_ADMISSION_ENABLED` | no | `false` | Admit Kubernetes Jobs labelled `galends/admission-mode` as a whole: a suspended Job is unsuspended once one reservation covers every pod it runs at once — an on-demand lease in its name, one of its owner's bookings, or the booking it names — and its pods are then admitted under it. Needs the `batch/jobs` RBAC rule. See **Jobs admitted as a whole** |
+| `JOB_ADMISSION_INTERVAL` | no | `30` | Seconds between Job admission passes (also woken by Job events, reservation changes, GPUs coming free, and a waiting Job's booking opening) |
+| `JOB_START_TIMEOUT_SECONDS` | no | `600` | How long an admitted Job's pods may take to all be bound to nodes before it is suspended again and requeued — and, once started, how long it may run short of a placed pod; `0` = never |
 | `K8S_TLS_STRICT_VERIFY` | no | `true` | OpenSSL strict X.509 verification on the connection to the Kubernetes API server. Python 3.13 enables these checks by default, and they require an Authority Key Identifier extension on the certificates the chain runs through — a cluster PKI built by older tooling may not carry one, and every API call then fails with `CERTIFICATE_VERIFY_FAILED ... Missing Authority Key Identifier` despite a correctly mounted service-account `ca.crt`. Regenerating the apiserver certificate with an AKID is the real fix; `false` is the escape hatch until then, and logs `k8s.tls_relaxed` at WARNING on every startup. **Not** `insecure-skip-tls-verify`: the chain is still verified against the mounted CA, validity dates still apply, and the hostname is still matched |
 | `POD_NAME` | no | *(hostname)* | This pod's name, from the downward API; used as the singleton Lease holder identity. Falls back to `HOSTNAME`, then the system hostname |
 | `POD_NAMESPACE` | no | *(service-account namespace)* | Namespace the singleton Lease is created in, from the downward API. Falls back to the in-cluster service-account namespace, then `default` |
@@ -833,10 +836,12 @@ The controller needs read access to pods across all namespaces, write access
 so it can evict pods whose reservation is cancelled mid-window or whose
 runtime guarantee has elapsed and capacity is needed, `get`/`list` on
 nodes so the preemption sweep can compute physical GPU capacity per class,
-and `get`/`create`/`update` on `coordination.k8s.io` leases for the
-singleton guard that stops a second instance from running.  The lease rule is
-the only optional one: without it the controller logs a warning and runs
-unguarded rather than failing to start.
+`get`/`create`/`update` on `coordination.k8s.io` leases for the
+singleton guard that stops a second instance from running, and — for Job
+admission (`JOB_ADMISSION_ENABLED`) — `get`/`list`/`watch`/`patch` on
+`batch` jobs.  The lease rule is optional (without it the controller logs a
+warning and runs unguarded rather than failing to start), and so is the jobs
+rule while Job admission is off.
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -856,6 +861,9 @@ rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "create", "update"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "watch", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -1039,6 +1047,60 @@ spec:
           nvidia.com/gpu: "2"
 ```
 
+### Jobs admitted as a whole (`JOB_ADMISSION_ENABLED`)
+
+A Kubernetes Job whose pods must run together can ask to be admitted **as a
+whole** instead of pod by pod: label it `galends/admission-mode` and create it
+suspended.  The controller works out what it needs from its spec — pods at once
+(`min(parallelism, completions)`) × GPUs per pod — and unsuspends it once one
+reservation covers all of it, then admits each of its pods under that
+reservation.  Waiting, blocked and admitted are reported as Events on the Job
+(`kubectl describe job`).
+
+| `galends/admission-mode` | Covered by | Also needs |
+|---|---|---|
+| `on-demand` | one on-demand lease for the whole Job, ranked by the reservation service alongside pending pods (or an open booking of yours that holds it all) | `galends/minimum-runtime-seconds`, a usage group |
+| `reservation` | one of your bookings that holds every pod at once for the Job's duration | `galends/minimum-runtime-seconds` |
+| `reservation-id` | the booking named in `galends/reservation-id`, once it is open | `galends/reservation-id` |
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ddp-train
+  namespace: jsmith
+  labels:
+    galends/admission-mode: reservation
+  annotations:
+    galends/minimum-runtime-seconds: "7200"
+spec:
+  suspend: true              # the controller unsuspends it
+  parallelism: 4
+  completions: 4
+  completionMode: Indexed
+  template:
+    metadata:
+      labels:
+        gpu-class: h100
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: trainer
+          resources:
+            limits:
+              nvidia.com/gpu: "2"   # 4 pods x 2 = 8 GPUs, all at once
+```
+
+If its pods are not all placed on nodes within `JOB_START_TIMEOUT_SECONDS`, the
+Job is suspended again (its pods stopped together, which does not count against
+its `backoffLimit`) and requeued; the same applies, after it started, to running
+short of a pod for that long.  Preempting it, or losing the reservation it runs
+under, suspends the whole Job the same way.  To pause a Job, set
+`galends/admission-hold: "true"` on it (and remove it to resume) rather than
+flipping `suspend` yourself.  Full reference: `docs/POD-ANNOTATIONS.md` §9.  A
+program that creates Jobs on users' behalf, such as the Slurm broker, should also
+read `docs/SLURM-INTEGRATION.md`.
+
 ---
 
 ## Service key management
@@ -1076,6 +1138,8 @@ gpu-reservation-controller/
 │   ├── SCHEDULING.md         Reservation-app scheduling behaviour reference (shared copy)
 │   ├── POD-ANNOTATIONS.md    Pod-annotation reference for in-pod consumers
 │   │                         (Jupyter/VS Code widgets) reading them via downwardAPI
+│   ├── SLURM-INTEGRATION.md  Guide for a broker that creates Jobs on users'
+│   │                         behalf (the Slurm integration)
 │   └── lifecycle.mmd/.png    Pod lifecycle state diagram (Mermaid + rendered)
 ├── requirements.txt
 ├── requirements-dev.txt
