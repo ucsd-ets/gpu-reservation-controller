@@ -21,7 +21,8 @@ import math
 import random
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from typing import Collection, Iterable, Literal, NamedTuple, Optional, Protocol
+from decimal import Decimal
+from typing import Collection, Iterable, Literal, Mapping, NamedTuple, Optional, Protocol
 
 from .log_fields import kv
 from .schemas import ReservationResponse
@@ -248,6 +249,131 @@ def node_counts_by_class(
         (gpu_class, len(nodes)) for gpu_class, nodes in capacity_by_node_class.items()
     )
     return counts
+
+
+# ---------------------------------------------------------------------------
+# Per-GPU cpu / memory limits declared on a class's nodes
+# ---------------------------------------------------------------------------
+
+
+def strictest_per_gpu_limits(
+    nodes: Mapping[str, Mapping[str, Decimal]],
+) -> dict[str, Decimal]:
+    """The per-GPU limits a class enforces, from what each of its nodes declares.
+
+    *nodes* is ``{node_name: {resource: per GPU}}`` -- one node's
+    ``k8s_client.get_node_per_gpu_limits``.  For each resource any node bounds,
+    the smallest value any node declares: the class's nodes may disagree, and a
+    pod admitted under the class can land on any of them, so only the strictest
+    value holds wherever it lands.  A node declaring nothing loosens nothing --
+    it is unbounded, and a pod within the others' limit fits it too.  Pure.
+    """
+    out: dict[str, Decimal] = {}
+    for declared in nodes.values():
+        for resource, per_gpu in declared.items():
+            if resource not in out or per_gpu < out[resource]:
+                out[resource] = per_gpu
+    return out
+
+
+def per_gpu_limits_agree(nodes: Mapping[str, Mapping[str, Decimal]]) -> bool:
+    """Whether every node of a class declares the same per-GPU limits.
+
+    Compared by value, so ``64Gi`` on one node and ``68719476736`` on another
+    agree.  A node declaring a limit the others do not is a disagreement: the
+    class is held to it all the same.  Pure.
+    """
+    return len({tuple(sorted(d.items())) for d in nodes.values()}) <= 1
+
+
+class LimitExcess(NamedTuple):
+    """One resource a pod requests more of than its GPUs allow on its class."""
+
+    resource: str        # "cpu" | "memory"
+    requested: Decimal   # what the pod requests (k8s_client.get_pod_cpu_memory_requests)
+    per_gpu: Decimal     # the class's per-GPU limit
+    allowed: Decimal     # per_gpu x the GPUs the pod requests
+
+
+def per_gpu_limit_excess(
+    requests: Mapping[str, Decimal],
+    gpus: int,
+    limits: Optional[Mapping[str, Decimal]],
+) -> tuple[LimitExcess, ...]:
+    """Every resource *requests* exceeds *gpus* times its per-GPU limit.
+
+    Empty when the pod is within every limit, when its class bounds nothing
+    (*limits* ``None`` or empty -- no data yet is treated the same, so a missing
+    snapshot never refuses a pod), and for a pod requesting no GPUs, which no
+    path admits anyway.  The allowance scales with the GPUs requested: a 2-GPU
+    pod on an 8-CPU-per-GPU class may request 16 CPUs.  A resource the pod does
+    not request counts as zero.  Ordered by resource name, so a message built
+    from it is stable.  Pure.
+    """
+    if gpus < 1 or not limits:
+        return ()
+    excess = []
+    for resource in sorted(limits):
+        per_gpu = limits[resource]
+        allowed = per_gpu * gpus
+        requested = requests.get(resource, Decimal(0))
+        if requested > allowed:
+            excess.append(LimitExcess(resource, requested, per_gpu, allowed))
+    return tuple(excess)
+
+
+# Every memory suffix Kubernetes accepts, largest unit first, binary and decimal
+# interleaved: the first that divides a value exactly is how it was most likely
+# written (64Gi, 64G), where trying one family first would render 64G as
+# 62500000Ki.
+_BYTE_SUFFIXES = tuple(sorted(
+    (
+        ("Ei", 2**60), ("Pi", 2**50), ("Ti", 2**40), ("Gi", 2**30), ("Mi", 2**20),
+        ("Ki", 2**10), ("E", 10**18), ("P", 10**15), ("T", 10**12), ("G", 10**9),
+        ("M", 10**6), ("k", 10**3),
+    ),
+    key=lambda suffix: -suffix[1],
+))
+
+
+def format_quantity(resource: str, qty: Decimal) -> str:
+    """*qty* of *resource* as a person would write it back: ``64Gi``, ``7.5``.
+
+    Memory takes the largest unit that divides it exactly, so ``2 x 64Gi``
+    reads ``128Gi`` rather than ``137438953472`` and ``64G`` stays ``64G``.
+    Anything else is a plain decimal without trailing zeros (``7500m`` of cpu
+    reads ``7.5``).  The single rendering both log lines and Event messages
+    use, so the two agree, and stable for the same value however it was
+    written.  Pure.
+    """
+    if resource == "memory":
+        for suffix, factor in _BYTE_SUFFIXES:
+            if qty >= factor and qty % factor == 0:
+                return f"{qty // factor}{suffix}"
+    return format(qty.normalize(), "f")
+
+
+class PerGpuLimitChange(NamedTuple):
+    """How one class's per-GPU limits moved between two node snapshots.
+
+    Only made for a class whose nodes' declarations changed at all -- a node
+    joined, left, or was relabelled -- so a quiet cluster produces none.
+    """
+
+    gpu_class: str
+    old: dict[str, Decimal]                 # enforced before (strictest_per_gpu_limits)
+    new: dict[str, Decimal]                 # enforced now
+    old_nodes: dict[str, dict[str, Decimal]]  # what each node of the class declared before
+    nodes: dict[str, dict[str, Decimal]]    # what each node of the class declares now
+
+    @property
+    def agrees(self) -> bool:
+        """Whether the class's nodes now declare the same limits."""
+        return per_gpu_limits_agree(self.nodes)
+
+    @property
+    def agreed_before(self) -> bool:
+        return per_gpu_limits_agree(self.old_nodes)
 
 
 class NodeMatcher(Protocol):
@@ -811,6 +937,10 @@ class ManagedJob:
     start_time: Optional[datetime] = None    # status.startTime: set when unsuspended
     started_at: Optional[datetime] = None    # galends/started-at: all pods bound
     placement: Optional[NodeMatcher] = None  # the template's node selector / affinity
+    # What one pod of the Job requests of cpu and memory (requests, else
+    # limits: a pod template is not defaulted), judged against its class's
+    # per-GPU limits before the Job is admitted.  None: not read.
+    pod_requests: Optional[dict[str, Decimal]] = None
     problems: tuple[str, ...] = ()
     annotations: Optional[dict[str, str]] = None  # galends/* annotations, for the app
     # galends/admission-hold: "true" (paused: never unsuspended, suspended if
@@ -1390,6 +1520,22 @@ class ControllerState:
         # taken *before* a change does not undo it: uid -> (when, the record
         # set, or None for removed).  Pruned by each rebuild.
         self._gpu_pod_changes: dict[str, tuple[datetime, Optional[GpuPod]]] = {}
+
+        # Per-GPU cpu / memory limits, from the galends/max-cpu-per-gpu and
+        # galends/max-memory-per-gpu node labels or annotations.
+        # node_per_gpu_limits is what each node of each class declares
+        # (class -> node -> {resource: per GPU}; {} for a node declaring none),
+        # kept so a node joining, leaving or being relabelled is noticed.
+        # per_gpu_limits is what each class enforces -- the strictest any of
+        # its nodes declares -- and only lists a class that bounds something.
+        # A pod requesting more than its GPUs allow is refused admission on
+        # every path (main._refuse_over_per_gpu_limits).  Refreshed each queue
+        # tick and seeded at startup from the node LIST those already take; a
+        # failed snapshot leaves both intact, and a class absent from
+        # per_gpu_limits bounds nothing -- so before the first snapshot every
+        # pod passes (fail-open, like the guards).
+        self.node_per_gpu_limits: dict[str, dict[str, dict[str, Decimal]]] = {}
+        self.per_gpu_limits: dict[str, dict[str, Decimal]] = {}
 
         # No-show tracking:
         # Maps reservation_id → deadline by which a matching pod must appear.
@@ -3058,6 +3204,43 @@ class ControllerState:
         free = node_free_from_pods(self.node_inventory, self.gpu_pods.values())
         self.node_free_by_node_class = free
         self.node_free_by_class = largest_node_free_by_class(free)
+
+    def install_per_gpu_limits(
+        self, declared: Mapping[str, Mapping[str, Mapping[str, Decimal]]],
+    ) -> list[PerGpuLimitChange]:
+        """Adopt the per-GPU limits one good node snapshot declared.
+
+        *declared* is ``{gpu_class: {node_name: {resource: per GPU}}}``, every
+        node of every class included (``snapshot_node_gpu_inventory``'s
+        ``limits_out``).  Replaces ``node_per_gpu_limits`` and
+        ``per_gpu_limits`` wholesale, and returns a change for each class whose
+        nodes' declarations differ from the last snapshot's, sorted by class --
+        on the first call, every class with a node declaring anything.  Called
+        only with a snapshot that succeeded.
+        """
+        new = {
+            gpu_class: {node: dict(limits) for node, limits in nodes.items()}
+            for gpu_class, nodes in declared.items()
+        }
+        old = self.node_per_gpu_limits
+        changed = [
+            PerGpuLimitChange(
+                gpu_class=gpu_class,
+                old=strictest_per_gpu_limits(old.get(gpu_class, {})),
+                new=strictest_per_gpu_limits(new.get(gpu_class, {})),
+                old_nodes=old.get(gpu_class, {}),
+                nodes=new.get(gpu_class, {}),
+            )
+            for gpu_class in sorted(set(old) | set(new))
+            if old.get(gpu_class, {}) != new.get(gpu_class, {})
+        ]
+        self.node_per_gpu_limits = new
+        self.per_gpu_limits = {
+            gpu_class: limits
+            for gpu_class, nodes in new.items()
+            if (limits := strictest_per_gpu_limits(nodes))
+        }
+        return changed
 
     def rebuild_gpu_pods(self, pods: dict[str, GpuPod], taken_at: datetime) -> None:
         """Replace ``gpu_pods`` with a snapshot's records, keeping later changes.

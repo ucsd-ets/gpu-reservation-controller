@@ -255,6 +255,8 @@ follow this grammar and are not expected to.
 | `demand` | int | GPUs demanded at a boundary, per class |
 | `committed` | int | peak GPUs a class's reservations commit, placed or not, over a window (on-demand guard 4) |
 | `overstay_gpus` | int | GPUs of a class held by pods past their runtime guarantee — overstayers and best-effort pods — on nodes the inventory counts; what reclaim could free (guard 3's activation) |
+| `cpu` / `memory` | Kubernetes quantity | cpu / memory a pod requests, summed as kube-scheduler sums it (init containers and sidecars included, RuntimeClass overhead not), on a refusal for exceeding a per-GPU limit |
+| `cpu_per_gpu` / `memory_per_gpu` | Kubernetes quantity | the most cpu / memory a pod may request per GPU it requests: the strictest value any node of its GPU class declares in a `galends/max-cpu-per-gpu` / `galends/max-memory-per-gpu` label or annotation (absent = not bounded) |
 | `kills` | int | victims selected at a boundary |
 | `short` | int | GPUs still short after preempting every eligible overstayer |
 | `sweep` | `A` \| `B` | preemption sweep phase (`phase=` is the pod lifecycle phase) |
@@ -354,7 +356,7 @@ both sides, whereas everywhere else an absent value means "not known".
 | `mode` | string | which variant of an operation ran (`kubeconfig` \| `in_cluster` for k8s auth; `seed` \| `resume` for a watch open; `created` \| `reacquired` \| `takeover` \| `renewed` for a singleton-lease write; `on-demand` \| `reservation` \| `reservation-id` for how a Job asked to be admitted) |
 | `section` | string | which part of a multi-part operation a line reports (config import/export) |
 | `guard` | int | which JIT admission guard held a candidate (1, 3, 4, 5) |
-| `annotation` | string | the annotation key a value was read from, on a parse failure |
+| `annotation` | string | the annotation (or node label) key a value was read from, on a parse failure |
 | `url` | string | outbound URL being fetched |
 | `level` | string | configured log level, at startup |
 | `path` | string | filesystem path, or the configured `ROOT_PATH` |

@@ -1020,6 +1020,78 @@ already performs.  Changes take effect on the next snapshot: within
 `QUEUE_PROCESSOR_INTERVAL` (300 s) for the admission guards, and one
 `CAPACITY_CHECK_INTERVAL` (3600 s) for the audit.
 
+### 6 — Limiting cpu and memory per GPU (optional)
+
+Capacity is counted in GPUs alone, so nothing stops a 1-GPU pod requesting most
+of a node's CPUs or memory — after which the node's other GPUs are free but
+unusable, because no pod needing them fits.  A node can say how much a pod may
+request **per GPU it requests**, and the controller refuses admission to a pod
+asking for more:
+
+```bash
+# At registration, so a replacement node carries it (kubelet flag, or your node pool's labels):
+#   --node-labels=galends/max-cpu-per-gpu=7500m,galends/max-memory-per-gpu=60Gi
+kubectl label node <gpu-node> galends/max-cpu-per-gpu=7500m galends/max-memory-per-gpu=60Gi
+
+# Or as annotations (the same keys), e.g. to tighten one node
+kubectl annotate node <gpu-node> galends/max-cpu-per-gpu=6
+
+# Labels show in a node listing (annotations do not)
+kubectl get nodes -L galends/max-cpu-per-gpu,galends/max-memory-per-gpu
+```
+
+**Semantics.**
+
+- The values are Kubernetes quantities (`8`, `7500m`; `64Gi`, `60G`), per GPU: a
+  2-GPU pod on a `galends/max-cpu-per-gpu=8` class may request 16 CPUs.  Either
+  key may be set alone.  A non-positive or unparseable value is ignored with a
+  `k8s.node_limit_invalid` **WARNING** naming the node.
+- A key set as both a label and an annotation on one node is held to the
+  **smaller** of the two.
+- **A class enforces the strictest value any of its nodes declares**, because a
+  pod admitted under the class can land on any of them.  A node declaring
+  nothing loosens nothing.  Cordoned, terminating and NotReady nodes count, so a
+  flapping node does not move the limit.  When a class's nodes disagree — at
+  startup, or when a node joins, leaves or is relabelled — the controller logs a
+  `node_limits.inconsistent` **WARNING** naming which nodes declare what; the
+  enforced value itself is logged as `node_limits.changed`.  A class whose nodes
+  genuinely differ refuses pods that would have fit its larger nodes: make the
+  nodes agree, or split them into separate GPU classes.
+- A pod's request is summed as kube-scheduler sums it: every container, plus
+  sidecars, against the largest init container (which the scheduler holds for
+  the pod's whole life); a pod-level `spec.resources` request replaces that.  A
+  limit stands in for an unset request.  **RuntimeClass overhead is not
+  counted** — users cannot change it — so leave room for it in the value if you
+  use one.
+- **Refused on every path** — a booking holder, an on-demand pod and a
+  best-effort pod alike — at routing, before any on-demand lease is requested,
+  and once more immediately before the toleration patch.  Its owner gets a
+  `Warning` `ExceedsPerGpuLimit` Event naming the request and the limit
+  (`POD_PROBLEM_EVENT_ENABLED`); the operator gets `pod.refused`.  A refused pod
+  is re-judged at each watch resync (~10 min), so relaxing the limit admits it
+  without recreating it.
+- **A Job admitted as a whole** (`galends/admission-mode`) is judged once,
+  before it is unsuspended: each of its pods is one template, so if one pod is
+  over, the whole Job stays suspended and is told why (`JobNotAdmissible`).
+  Its pods are then not judged one by one, so a replacement pod of a running
+  Job is not refused after a limit tightens.
+- **Admitted pods are never re-judged.**  Tightening a limit does not evict
+  anything already running.  An in-place resize of a running pod
+  (`pods/resize`) is not seen at all; enforce that with a
+  ValidatingAdmissionPolicy if your users have the permission.
+
+**Choosing the value.** Divide what pods can actually use — the node's
+*allocatable* cpu / memory, less what its DaemonSets request — by its GPU count,
+and round down.  A value computed from the node's raw capacity leaves the last
+GPU of a full node unschedulable for want of CPU or memory, with an on-demand
+pod sitting Pending under a charged lease.
+
+**Before the first node snapshot nothing is enforced** (fail-open, like the
+admission guards): the startup seed takes one before the pod watch starts, so
+this is only the case when that LIST fails.  A failed snapshot later keeps the
+limits already in force.  No extra RBAC is needed, and there is no config flag:
+a cluster whose nodes carry neither key behaves exactly as before.
+
 ---
 
 ## Pod requirements
@@ -1029,6 +1101,8 @@ Pods that should be managed by the controller must:
 1. Run in a namespace whose name matches the **reservation owner's username**.
 2. Carry the label `gpu-class=<label-value>` matching the reserved GPU class.
 3. Request `nvidia.com/gpu` resources in their container spec.
+4. Request no more cpu or memory than their GPU class's nodes allow per GPU,
+   where those nodes declare a limit (see **Limiting cpu and memory per GPU**).
 
 Example pod fragment:
 

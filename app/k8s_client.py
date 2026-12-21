@@ -7,6 +7,7 @@ Public surface
 --------------
 init_k8s(kubeconfig_path, strict_tls_verify)  — load credentials once at startup
 get_pod_gpu_count(pod)                       — sum nvidia.com/gpu requests
+get_pod_cpu_memory_requests(pod)             — cpu/memory a pod requests, summed as the scheduler sums them
 get_pod_booking_reference(pod)               — read galends/booking-reference annotation
 get_pod_usage_group(pod)                     — read galends/usage-group annotation (JIT lease group)
 get_pod_annotation_problems(pod, ...)        — job-input annotations the controller will ignore, and why
@@ -17,8 +18,9 @@ is_gpu_gated_pending(pod, taint_key)         — guard 1: is Pending fixable by 
 read_pod(name, namespace)                    — fetch current pod object
 snapshot_tolerated_pods(tol_key)             — one LIST → occupancy + claims + guard 3
 get_node_forced_gpu_capacity(node)           — read galends/force-node-capacity annotation
+get_node_per_gpu_limits(node)                — read galends/max-cpu-per-gpu / max-memory-per-gpu (label or annotation)
 node_exclusion_reason(node)                  — why a node's GPUs are not placeable (cordoned/deleting/NotReady)
-snapshot_node_gpu_inventory(taint_key)       — one LIST → allocatable GPUs per class, per node
+snapshot_node_gpu_inventory(taint_key)       — one LIST → allocatable GPUs per class, per node (and labels / per-GPU limits)
 snapshot_node_gpu_capacity(taint_key)        — per-class collapse of the inventory (preemption planning)
 apply_toleration(...)                        — PATCH a pod to add toleration + booking annotation
 PodWatcher                                   — async-generator based pod event stream
@@ -41,10 +43,12 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone, tzinfo
+from decimal import Decimal
 from typing import AsyncIterator, Callable, Iterable, NamedTuple, Optional, TypeVar
 
 from kubernetes import client as k8s_client, config as k8s_config, watch
 from kubernetes.client.rest import ApiException
+from kubernetes.utils.quantity import parse_quantity
 from urllib3.util.ssl_ import create_urllib3_context
 
 from .log_fields import kv
@@ -368,6 +372,120 @@ def get_pod_gpu_count(pod) -> int:
             total += int(requests.get("nvidia.com/gpu", 0))
         except (ValueError, TypeError):
             pass
+    return total
+
+
+# The resources a node may bound per GPU (see ``get_node_per_gpu_limits``), in
+# the order every message and log line names them.
+PER_GPU_RESOURCES = ("cpu", "memory")
+
+
+# The magnitudes a Kubernetes quantity can sensibly take: nano-units up to the
+# largest int64.  ``parse_quantity`` accepts more -- ``NaN``, ``Infinity``,
+# ``1e999999999`` -- and each would do damage here rather than merely be wrong:
+# a NaN raises on every comparison, which would fail the whole node snapshot
+# (and with it every guard that reads it) over one mistyped label, and an
+# extreme exponent makes rendering the value back a billion-digit string.
+_QUANTITY_MIN = Decimal("1e-9")
+_QUANTITY_MAX = Decimal(2**63 - 1)
+
+
+def _as_quantity(raw) -> Optional[Decimal]:
+    """One Kubernetes quantity (``"64Gi"``, ``"7500m"``, ``8``) as a ``Decimal``,
+    or ``None`` when it does not parse or lies outside what a quantity can
+    sensibly be (see ``_QUANTITY_MAX``).  Zero and negative values in range are
+    returned, for the caller to judge."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        qty = parse_quantity(raw)
+    except (ValueError, TypeError, ArithmeticError):
+        return None
+    if not qty.is_finite():
+        return None
+    # copy_abs, not abs(): abs() rounds to the context and raises Overflow on
+    # exactly the extreme exponents this is here to reject.
+    if qty != 0 and not _QUANTITY_MIN <= qty.copy_abs() <= _QUANTITY_MAX:
+        return None
+    return qty
+
+
+def _cpu_memory_requested(resources) -> dict[str, Decimal]:
+    """The cpu and memory one ``resources`` block requests -- a container's, or
+    the pod-level ``spec.resources`` -- with a limit standing in for an absent
+    request.
+
+    That fallback is the API server's own defaulting: a pod is stored with each
+    limit copied into any request left unset, so a pod read from the API never
+    needs it.  It keeps a hand-built pod reading the way the stored one would.
+    A quantity that does not parse counts as nothing (the API server would not
+    have accepted the pod), and so does a non-positive one.
+    """
+    if resources is None:
+        return {}
+    requests = getattr(resources, "requests", None) or {}
+    limits = getattr(resources, "limits", None) or {}
+    out: dict[str, Decimal] = {}
+    for name in PER_GPU_RESOURCES:
+        raw = requests.get(name)
+        qty = _as_quantity(raw if raw is not None else limits.get(name))
+        if qty is not None and qty > 0:
+            out[name] = qty
+    return out
+
+
+def _add_amounts(total: dict[str, Decimal], extra: dict[str, Decimal]) -> None:
+    for name, qty in extra.items():
+        total[name] = total.get(name, Decimal(0)) + qty
+
+
+def _peak_amounts(total: dict[str, Decimal], other: dict[str, Decimal]) -> None:
+    for name, qty in other.items():
+        if qty > total.get(name, Decimal(0)):
+            total[name] = qty
+
+
+def get_pod_cpu_memory_requests(pod) -> dict[str, Decimal]:
+    """What *pod* requests of cpu and memory, summed the way kube-scheduler sums it.
+
+    The regular containers plus every sidecar (an init container with
+    ``restartPolicy: Always``, which runs for the pod's whole life), against the
+    largest single init container plus the sidecars started before it --
+    whichever is larger, per resource.  An init container counts although it
+    exits: the scheduler holds that much on the node for the pod's whole life,
+    so a 32-CPU init step takes 32 CPUs from the node's other GPUs as surely as
+    a 32-CPU main container.  A pod-level ``spec.resources`` request replaces
+    the container total, as it does for the scheduler.
+
+    RuntimeClass ``spec.overhead`` is deliberately **not** added, unlike the
+    scheduler's ``PodRequests``: this is what the pod's *author* asked for,
+    which is what a per-GPU limit bounds and the only part its owner can change.
+    An operator running a RuntimeClass with overhead leaves room for it when
+    choosing the limit.
+
+    Returns only what the pod requests a positive amount of; a resource no
+    container requests is absent rather than ``0``.
+    """
+    spec = getattr(pod, "spec", None)
+    if spec is None:
+        return {}
+    total: dict[str, Decimal] = {}
+    for container in getattr(spec, "containers", None) or []:
+        _add_amounts(total, _cpu_memory_requested(getattr(container, "resources", None)))
+    sidecars: dict[str, Decimal] = {}
+    init_peak: dict[str, Decimal] = {}
+    for container in getattr(spec, "init_containers", None) or []:
+        requested = _cpu_memory_requested(getattr(container, "resources", None))
+        if getattr(container, "restart_policy", None) == "Always":
+            _add_amounts(total, requested)
+            _add_amounts(sidecars, requested)
+            running = dict(sidecars)
+        else:
+            running = dict(requested)
+            _add_amounts(running, sidecars)
+        _peak_amounts(init_peak, running)
+    _peak_amounts(total, init_peak)
+    total.update(_cpu_memory_requested(getattr(spec, "resources", None)))
     return total
 
 
@@ -1510,6 +1628,59 @@ def get_node_forced_gpu_capacity(node) -> Optional[int]:
     return value
 
 
+# Node keys bounding how much cpu and memory a pod may request per GPU it
+# requests -- an operator's statement about a node's hardware (a node with 8
+# GPUs and 64 schedulable CPUs can give each GPU 8), so that no pod takes so
+# much of either that the node's other GPUs cannot be used.  Like
+# ``FORCE_NODE_CAPACITY`` they are read off a node, never written.  Each may be
+# set as a node **label** -- which provisioning sets at registration (kubelet
+# ``--node-labels``, a node pool's labels), so a replacement node carries it --
+# or as an **annotation**, the per-node override this module already reads; a
+# node with both is held to the stricter.  The value is a Kubernetes quantity:
+# ``8`` or ``7500m`` CPUs, ``64Gi`` of memory.
+MAX_CPU_PER_GPU = "galends/max-cpu-per-gpu"
+MAX_MEMORY_PER_GPU = "galends/max-memory-per-gpu"
+PER_GPU_LIMIT_KEYS = {"cpu": MAX_CPU_PER_GPU, "memory": MAX_MEMORY_PER_GPU}
+
+
+def get_node_per_gpu_limits(node) -> dict[str, Decimal]:
+    """Read *node*'s per-GPU limits: ``{resource: most a pod may request per GPU}``.
+
+    Only the resources the node bounds appear, so ``{}`` means it declares no
+    limit at all.  A key set both as a label and as an annotation is held to
+    the smaller value: each is a ceiling the operator stated, and honouring the
+    looser would make the other one meaningless.
+
+    A value that does not parse as a quantity, or is not positive, is ignored
+    with a ``k8s.node_limit_invalid`` WARNING naming the node and the key -- the
+    tolerant-parse-and-say-so posture ``get_node_forced_gpu_capacity`` takes.
+    Zero is rejected rather than honoured: a node allowing no cpu or memory per
+    GPU would refuse every pod that asks for any, which no operator means.
+    """
+    metadata = node.metadata
+    sources = (
+        getattr(metadata, "labels", None) or {},
+        getattr(metadata, "annotations", None) or {},
+    )
+    limits: dict[str, Decimal] = {}
+    for resource, key in PER_GPU_LIMIT_KEYS.items():
+        for source in sources:
+            raw = source.get(key)
+            if raw is None or str(raw).strip() == "":
+                continue
+            qty = _as_quantity(str(raw).strip())
+            if qty is None or qty <= 0:
+                log.warning("%s", kv(
+                    event="k8s.node_limit_invalid", node=metadata.name,
+                    annotation=key, value=raw,
+                    reason="not_a_quantity" if qty is None else "not_positive",
+                ))
+                continue
+            if resource not in limits or qty < limits[resource]:
+                limits[resource] = qty
+    return limits
+
+
 def node_exclusion_reason(node) -> Optional[str]:
     """Return why *node*'s GPUs are not placeable, or ``None`` when they are.
 
@@ -1554,6 +1725,7 @@ async def snapshot_node_gpu_inventory(
     gpu_resource: str = "nvidia.com/gpu",
     *,
     labels_out: Optional[dict[str, dict[str, str]]] = None,
+    limits_out: Optional[dict[str, dict[str, dict[str, Decimal]]]] = None,
 ) -> dict[str, dict[str, int]]:
     """Return allocatable GPUs per GPU-class label, broken down **per node**.
 
@@ -1583,6 +1755,13 @@ async def snapshot_node_gpu_inventory(
     every node the inventory records, from the same LIST, so a pod's node
     selector can be checked against exactly the nodes counted here without a
     second one.
+
+    When *limits_out* is given, it is filled with ``{gpu_class: {node_name:
+    per-GPU limits}}`` (``get_node_per_gpu_limits``; ``{}`` for a node that
+    declares none) for **every** node carrying a class's taint -- including the
+    cordoned, deleting and NotReady ones the inventory leaves out.  A node out
+    of service still describes its class's hardware, and counting it keeps the
+    class's limit from moving each time a node flaps NotReady.
     """
     log.debug("%s", kv(event="k8s.list_nodes", purpose="gpu_inventory"))
     node_list = await _run(_core_v1.list_node)
@@ -1592,6 +1771,10 @@ async def snapshot_node_gpu_inventory(
         classes = {t.value for t in taints if t.key == taint_key and t.value}
         if not classes:
             continue
+        if limits_out is not None:
+            node_limits = get_node_per_gpu_limits(node)
+            for gpu_class in classes:
+                limits_out.setdefault(gpu_class, {})[node.metadata.name] = dict(node_limits)
         # Checked after the taint so only GPU nodes are logged: a cordoned or
         # NotReady node outside every class is none of this snapshot's business.
         excluded = node_exclusion_reason(node)
@@ -2210,7 +2393,7 @@ async def emit_admission_paused_event(
 # Events telling a pending pod's owner why it is not running yet, whose
 # message ``main`` renders -- the siblings of OnDemandLeaseDenied and
 # OnDemandAdmissionPaused, which report the app refusing or a class being
-# paused.  The first six say something *about the pod* stops the controller
+# paused.  The first seven say something *about the pod* stops the controller
 # admitting it; the rest, that it is waiting -- for a reservation it is queued
 # on, for room on the nodes it asked for, or for GPU capacity the app gave to
 # requests ahead of it.  Each reason maps to the Event's
@@ -2220,6 +2403,7 @@ LEASE_REJECTED_REASON = "OnDemandLeaseRejected"
 UNKNOWN_GPU_CLASS_REASON = "UnknownGpuClass"
 NO_RESERVATION_REASON = "NoReservation"
 NO_GPU_REQUEST_REASON = "NoGpuRequest"
+EXCEEDS_PER_GPU_LIMIT_REASON = "ExceedsPerGpuLimit"
 ANNOTATION_IGNORED_REASON = "AnnotationIgnored"
 NO_MATCHING_NODE_REASON = "NoMatchingNode"
 WAITING_FOR_NODE_REASON = "WaitingForNode"
@@ -2247,6 +2431,7 @@ _PENDING_POD_EVENTS: dict[str, tuple[str, str, str]] = {
     UNKNOWN_GPU_CLASS_REASON: ("Warning", "AdmitPod", "gpu-unknown-class-"),
     NO_RESERVATION_REASON: ("Warning", "AdmitPod", "gpu-no-reservation-"),
     NO_GPU_REQUEST_REASON: ("Warning", "AdmitPod", "gpu-no-request-"),
+    EXCEEDS_PER_GPU_LIMIT_REASON: ("Warning", "AdmitPod", "gpu-per-gpu-limit-"),
     ANNOTATION_IGNORED_REASON: ("Warning", "ReadAnnotations", "gpu-annotation-ignored-"),
     NO_MATCHING_NODE_REASON: ("Warning", "RequestOnDemandLease", "gpu-no-matching-node-"),
     # Normal, like WaitingForReservation: the owner chose the nodes, and they
@@ -2315,6 +2500,8 @@ async def emit_pending_pod_event(
       qualify for on-demand admission either.
     - ``NoGpuRequest`` -- the pod carries a ``gpu-class`` label but requests
       no ``nvidia.com/gpu``, so the controller ignores it.
+    - ``ExceedsPerGpuLimit`` -- it requests more cpu or memory than its GPU
+      class's nodes allow per GPU it requests, so it is refused admission.
     - ``AnnotationIgnored`` -- one of its ``galends/*`` job-input annotations
       was invalid, or asks for something this deployment does not offer.
     - ``NoMatchingNode`` -- its node selector or required node affinity allows
