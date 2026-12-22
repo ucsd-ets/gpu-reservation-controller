@@ -141,7 +141,8 @@ one Job.
 | `--constraint` | required node affinity on the template | Kubernetes node labels only: map Slurm features onto them. |
 | `--time` | the broker's own timer, and `galends/minimum-runtime-seconds` | §7.4, §8 |
 | `--dependency`, `--begin`, `--hold`, QOS and association limits | `galends/admission-hold`, until Slurm would start the job | §5 |
-| a GPU booking in the reservation app | `galends/admission-mode: reservation-id` and `galends/reservation-id` | **Not** `--reservation`, which names a Slurm reservation and is validated by slurmctld. Carry the booking id some other way: a job_submit plugin, a SPANK option, or `--comment`. |
+| a GPU booking in the reservation app | `galends/admission-mode: reservation-id` and `galends/reservation-id` | `--reservation=res-42`, taken over by a job_submit plugin (§4.1). Without the plugin slurmctld looks for a Slurm reservation of that name and refuses the job. |
+| no booking named | `galends/admission-mode: on-demand` | The recommended default (§4.1). |
 | `--array` | one Job per array task | Each is admitted on its own. |
 | `--het-job`, mixed GPU types | — | Not expressible as one Job. |
 | no GPUs | no `galends/admission-mode` label | The controller admits only GPU Jobs. A labelled Job with no GPU request is not admissible. |
@@ -253,8 +254,80 @@ spec:
 - **Every mode also requires that the class's nodes can place every pod at once
   right now.** Until they can, the Job waits with `WaitingForNode`; if they never
   could, it gets `JobDoesNotFit`.
-- **The controller knows nothing about Slurm partitions or QOS.** Mapping them to
-  modes is the natural way to let users choose.
+- **The controller knows nothing about Slurm partitions, QOS or `--reservation`.**
+  The broker turns what the user typed into a mode (§4.1).
+
+### 4.1 Letting users choose from Slurm
+
+Recommended: **on-demand unless the user names a booking**, and
+`--reservation=res-<id>` to name one.
+
+| The user types | Mode |
+|---|---|
+| nothing | `on-demand` |
+| `--reservation=res-42` | `reservation-id`, with `galends/reservation-id: res-42` |
+
+`--reservation` is the option Slurm users already know for this, and it works the
+same in `sbatch`, `srun`, `salloc`, `#SBATCH` lines and `SBATCH_RESERVATION`. The
+number is the booking's id in the reservation app.
+
+**It needs a job_submit plugin.** slurmctld runs the plugin before it looks the
+reservation up, so the plugin can note the booking for the broker and clear the
+field. In `job_submit.lua`, here with the job's Extra field to carry the note:
+
+```lua
+-- Take a GPU booking out of --reservation, before Slurm looks for a reservation of its own
+local function take_booking(job)
+    local text = job.reservation
+    if not text or text == "" then return true end
+    local id = text:match("^res%-(%d+)$") or text:match("^(%d+)$")
+    if not id then
+        slurm.log_user("--reservation=%s: give the booking's number, as in --reservation=res-42", text)
+        return false
+    end
+    job.extra = "mode=reservation-id booking=" .. id
+    job.reservation = ""
+    return true
+end
+
+function slurm_job_submit(job, partitions, uid)
+    job.extra = "mode=on-demand"
+    return take_booking(job) and slurm.SUCCESS or slurm.ERROR
+end
+
+function slurm_job_modify(job, record, partitions, uid)
+    return take_booking(job) and slurm.SUCCESS or slurm.ERROR
+end
+```
+
+This was tried on Slurm 26.11.1, up to the point where the job is queued: each of
+the forms above, job arrays, and `scontrol update`. Try it again on another version.
+
+- **Merge it into the plugin the site has.** The example overwrites Extra. A broker
+  that keeps other marks there must add to them, in both functions.
+- **The modify function matters too.** Without it,
+  `scontrol update jobid=N reservation=res-42` is refused as an invalid
+  reservation. With it, the broker must act on the change: delete the pending Job
+  and create it again in the new mode. Refuse the change once the Job is admitted.
+- **A site with Slurm reservations of its own** should take only the `res-<id>` form
+  and return success for any other name with the field left alone, so that
+  slurmctld checks it as usual. Its own reservations must then not be named
+  `res-<number>`.
+- **The plugin checks only the form of the id.** Whether the booking exists, is the
+  user's, and is of the right class and size comes later, as an Event on the Job
+  (`ReservationUnavailable`, `ReservationTooSmall`; §6.2). Show it to the user, or
+  the job just looks stuck.
+
+**What the default costs.** An `on-demand` Job uses a booking of its owner's only if
+that is open, with room for the whole Job and long enough, when the Job is
+considered. It does not wait for one that opens later. If the user forgets
+`--reservation` before their window opens, the Job can start under a lease, is
+charged for it, and is not moved to the booking when that opens, only once the
+lease's guarantee has run out. Tell the user which mode the job got when it is submitted.
+
+`reservation` mode, which picks one of the owner's bookings and never takes a
+lease, has no place in this scheme. A site that wants it can give it a QOS or a
+partition.
 
 ---
 
