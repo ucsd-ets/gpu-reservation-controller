@@ -72,6 +72,17 @@ def slot_end(r: ReservationResponse) -> datetime:
     return r.end_utc
 
 
+def owned_by(r: ReservationResponse, namespace: str) -> bool:
+    """Whether *r* is held by the user whose namespace is *namespace*.
+
+    A pod names its reservation in ``galends/booking-reference``, an
+    annotation, so the id it carries is checked against the reservation's
+    owner before the controller acts on that reservation for the pod -- above
+    all before cancelling one (lease teardown, lease-to-booking merge).
+    """
+    return r.user is not None and r.user.username == namespace
+
+
 def apply_push_to_active(
     current: list[ReservationResponse],
     pushed: list[ReservationResponse],
@@ -3542,7 +3553,8 @@ class ControllerState:
 
         A pod qualifies when it is controller-admitted, physically present
         (``node_resident``, not ``terminating``, ``gpu_count > 0``), its current
-        reservation is a live ``kind="on_demand"`` lease, and the same user holds
+        reservation is a live ``kind="on_demand"`` lease held by the pod's own
+        namespace (``owned_by`` -- merging cancels that lease), and the same user holds
         a currently-open booking with spare budget (``find_open_booking_for`` —
         which checks *budget*, not equal ``gpu_count``, so a pod using **fewer**
         GPUs than the booking reserved still merges).  A pod whose current
@@ -3581,6 +3593,9 @@ class ControllerState:
                 (r for r in self.reservations if r.id == p.reservation_id), None
             )
             if current is None or current.kind != "on_demand":
+                continue
+            if not owned_by(current, p.namespace):
+                # Merging retires the lease: only ever the pod's own.
                 continue
             res = self.find_open_booking_for(
                 p.namespace,

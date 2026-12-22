@@ -154,6 +154,65 @@ and `galends/guaranteed-until` — see **Runtime guarantees and demand-driven
 preemption** below — plus the **reservation facts** described next.  None of
 them is enforced by Kubernetes; all are informational only.
 
+### Who may write the toleration and the record: the admission policy
+
+The toleration and the `galends/` record above are what admission *is*: the
+controller adds them, and rebuilds occupancy and guarantees from them (see
+**In-memory state only**).  Kubernetes itself does not reserve either for the
+controller.  Whoever can create or edit a pod can write its tolerations
+(including one tolerating every taint), its `spec.nodeName` (which skips the
+scheduler, and with it the taint), and its annotations.  Owner checks such as
+`controller.owned_by` (lease teardown and merge cancel only a lease the pod's
+namespace holds) keep a record from reaching another user's reservation.  But
+no check of the annotation itself can tell the controller's write from anyone
+else's, so the chart can enforce that only the controller writes them.
+
+`helm/gpu-reservation-controller/templates/admission-policy.yaml` closes this
+with a **ValidatingAdmissionPolicy** (`admissionPolicy.enabled`, default off;
+Kubernetes 1.30+).  It covers pods, on CREATE and UPDATE, in every namespace
+but `exemptNamespaces` (plus the release namespace), or in those
+`namespaceSelector` picks.  From anyone but the controller's ServiceAccount
+(`system:serviceaccount:<release ns>:<serviceAccountName helper>`, as a
+`matchCondition`, plus `exemptUsers` / `exemptGroups`) it refuses:
+
+- the `gpu-class-reservation` toleration, or one tolerating every taint, on a new
+  pod, and either added to an existing one (tolerations can only be added on
+  update, so a rising count is the test);
+- any `galends/` annotation on a new pod except the job inputs, and any change
+  (add, edit, remove) to one on an existing pod;
+- with `denyNodeName` (on by default), `spec.nodeName` on a new pod.
+
+Three choices are load-bearing:
+
+- **Protected by prefix, inputs by allow-list.**  Every `galends/` key but the
+  three pod job inputs (`MIN_RUNTIME_ANNOTATION`, `RUNTIME_GUARANTEE_ANNOTATION`,
+  `USAGE_GROUP_ANNOTATION`) is the controller's, so a key the controller starts
+  writing later is protected without touching the policy.  A *new pod input*
+  must be added to the policy's `inputKeys`, or every pod using it is refused.
+  `tests/test_admission_policy.py` fails the build when the two drift, and pins
+  the toleration key to `TOLERATION_KEY`.
+- **Warn and Audit by default**, not Deny.  The likeliest casualty of a
+  cluster-wide pod policy is a node agent that tolerates every taint (a GPU
+  operator's DaemonSets) in a namespace nobody thought to exempt, and refusing
+  those breaks the GPU nodes themselves.  The operator runs it reporting-only,
+  exempts what it flags, then sets `validationActions: [Deny]`.
+- **Checked against a real API server.**  CEL is compiled and evaluated only by
+  kube-apiserver, and a mistake there refuses every pod or none.
+  `scripts/check_admission_policy.sh` starts etcd and kube-apiserver alone (no
+  scheduler, controller-manager or kubelet: admission runs in the API server),
+  installs the rendered policy with Deny, and checks each case both ways as a
+  user, as the controller and in an exempt namespace.  The `admission-policy` CI
+  job runs it on Kubernetes 1.30 and 1.32.  It is not a prerequisite of the image
+  build, since the policy is opt-in.
+
+**Not covered**: namespaces the binding exempts; anyone who can bind pods
+(`pods/binding`) or edit the policy and its binding; and a Job's own record
+annotations, which the policy does not match (the controller checks those
+itself: see **Kubernetes Jobs admitted as a whole**).  **RBAC**: the chart's
+install needs permission to create `validatingadmissionpolicies` and
+`validatingadmissionpolicybindings`, cluster-scoped; the controller's
+ServiceAccount needs nothing new.
+
 ### Reservation-fact annotations
 
 `booking-reference` names *which* reservation a pod runs under, but an in-pod
@@ -605,9 +664,10 @@ currently-open booking the same user holds that has spare budget
 (`find_open_booking_for` — budget-based, **not** equal-`gpu_count`, so a pod using
 **fewer** GPUs than the booking reserved still merges, which chaining never
 could).  It is the proactive sibling of `plan_pod_adoptions`, sharing the same
-occupancy-budget tally, but drops the `_past_guarantee` gate.  A pod whose
-current reservation is already a booking, or that has no open booking, is left
-untouched (a pod still in its **pre-booking** window stays on its lease —
+occupancy-budget tally, but drops the `_past_guarantee` gate.  Since merging
+cancels the lease, the lease must be one the pod's own namespace holds
+(`controller.owned_by`).  A pod whose current reservation is already a booking,
+or that has no open booking, is left untouched (a pod still in its **pre-booking** window stays on its lease —
 correctly — until the booking opens).
 
 `_merge_ondemand_into_bookings` in `main.py` executes it, modelled on
@@ -1044,9 +1104,11 @@ in memory**: the pod's `galends/booking-reference` annotation resolves to the
 reservation id, and the reservation's own `kind` field — the app returns leases
 as `kind="on_demand"` and the pull keeps them in `state.reservations` — is read
 live to decide.  Only `kind == "on_demand"` rows are touched (a booking's pod
-ending never cancels anything); the cancel is idempotent and best-effort (a
-failure just logs — the next poll reconciles), and occupancy is released
-independently.
+ending never cancels anything), and only one the pod's own namespace holds
+(`controller.owned_by`): the id is read off an annotation, so a lease another
+user holds is left alone and logged (`lease.teardown_skipped`).  The cancel is
+idempotent and best-effort (a failure just logs — the next poll reconciles), and
+occupancy is released independently.
 
 **RBAC / config**: no new Kubernetes permissions (admission reuses the
 existing pod-patch path); `ONDEMAND_HORIZON_MINUTES` and

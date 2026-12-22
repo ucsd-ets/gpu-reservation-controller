@@ -69,7 +69,9 @@ def _pod(uid: str, *, reservation_id: int | None, phase: str = "Running") -> Sim
     )
 
 
-def _lease_state(res_id: int, *, kind: str = "on_demand", status: str = "active") -> ControllerState:
+def _lease_state(
+    res_id: int, *, kind: str = "on_demand", status: str = "active", username: str = USERNAME,
+) -> ControllerState:
     from datetime import datetime, timedelta, timezone
 
     now = datetime.now(timezone.utc)
@@ -82,7 +84,8 @@ def _lease_state(res_id: int, *, kind: str = "on_demand", status: str = "active"
         gpu_class_id=GPU_CLASS_ID,
         gpu_class_label=GPU_CLASS_LABEL,
         gpu_count=1,
-        username=USERNAME,
+        username=username,
+        with_user=True,  # the app returns a lease with its owner
     )
     state = ControllerState()
     state.reservations = [lease]
@@ -131,6 +134,21 @@ def test_deleted_booking_pod_does_not_cancel():
     # A user booking's pod ending must never cancel the reservation.
     assert client.cancel_calls == []
     assert any(r.id == 500 for r in state.reservations)
+
+
+def test_a_pod_naming_another_users_lease_cancels_nothing():
+    # The lease id is read off the pod's own annotation: a lease someone else
+    # holds is never this pod's to give back, whichever way the pod goes.
+    for event in (
+        ("DELETED", _pod("uid-1", reservation_id=500)),
+        ("MODIFIED", _pod("uid-1", reservation_id=500, phase="Succeeded")),
+    ):
+        state = _lease_state(500, username="mallory")
+        client = _FakeClient()
+        _run(state, client, [event])
+
+        assert client.cancel_calls == []
+        assert any(r.id == 500 and r.status == "active" for r in state.reservations)
 
 
 def test_already_cancelled_lease_not_recancelled():

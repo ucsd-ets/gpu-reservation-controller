@@ -353,6 +353,51 @@ serviceAccount:
   annotations: {}
 
 # ---------------------------------------------------------------------------
+# Admission policy (optional; Kubernetes 1.30+)
+# ---------------------------------------------------------------------------
+#
+# A ValidatingAdmissionPolicy that lets only the controller's ServiceAccount
+# put pods onto the reserved GPU nodes and write the galends/ annotations the
+# controller records on pods.  In the namespaces it covers, it refuses:
+#   - a pod created with the gpu-class-reservation toleration, or one
+#     tolerating every taint, and that toleration added to an existing pod;
+#   - a pod created with a controller-written galends/ annotation, and any
+#     change to one on an existing pod (the job inputs
+#     galends/minimum-runtime-seconds, galends/runtime-guarantee and
+#     galends/usage-group stay free to write);
+#   - with denyNodeName, a pod created with spec.nodeName set.
+# See README, "Admission policy".
+
+admissionPolicy:
+  enabled: false
+  # -- Warn and Audit report what the policy would refuse without refusing it.
+  # Run it that way first, check the warnings and the audit log for anything
+  # legitimate it would stop (add those namespaces to exemptNamespaces), then
+  # switch to ["Deny"].  Deny and Warn cannot be combined.
+  validationActions: ["Warn", "Audit"]
+  # -- Namespaces the policy never applies to.  The release namespace is always
+  # added.  Add every namespace that runs node agents tolerating every taint
+  # (a GPU operator, a monitoring DaemonSet), or that sets spec.nodeName.
+  exemptNamespaces:
+    - kube-system
+    - kube-public
+    - kube-node-lease
+  # -- Select the namespaces the policy applies to instead (a label selector);
+  # replaces exemptNamespaces when set.  E.g. only user namespaces:
+  #   namespaceSelector:
+  #     matchLabels:
+  #       example.edu/user-namespace: "true"
+  namespaceSelector: {}
+  # -- Also refuse pods created with spec.nodeName set.  A pod bound to a node
+  # directly skips the scheduler, and with it the taint that keeps pods off the
+  # reserved GPU nodes until they are admitted.
+  denyNodeName: true
+  # -- Users and groups exempt besides the controller's own ServiceAccount,
+  # e.g. an administrators' group.
+  exemptUsers: []
+  exemptGroups: []
+
+# ---------------------------------------------------------------------------
 # Service (exposes the /health endpoint within the cluster)
 # ---------------------------------------------------------------------------
 
