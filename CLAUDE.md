@@ -52,7 +52,7 @@ app/
 ├── reservation_client.py httpx async client — fetches reservations + GPU classes; creates/cancels JIT on-demand reservations
 ├── log_fields.py         kv() — renders log message bodies as key=value fields (see docs/LOG-FIELDS.md)
 ├── trace.py              Per-unit-of-work trace ids + X-Client-Trace propagation (see **Trace ids**)
-├── k8s_client.py         Kubernetes wrapper — PodWatcher / JobWatcher, Job readers and the one-patch Job admission (patch_job_admission), apply_toleration, annotate_runtime_guarantee, emit_preempted_event, snapshot_tolerated_pods / snapshot_node_gpu_inventory (per-node, cordoned/deleting/NotReady nodes excluded, honouring the galends/force-node-capacity node annotation; optionally node labels and per-GPU cpu/memory limits too) / snapshot_node_gpu_capacity (per-class collapse of it), get_pod_node_placement (a pod's nodeSelector + required node affinity, as a matchable NodePlacement), get_node_per_gpu_limits / get_pod_cpu_memory_requests (see **Per-GPU cpu and memory limits**)
+├── k8s_client.py         Kubernetes wrapper — PodWatcher / JobWatcher, Job readers and the one-patch Job admission (patch_job_admission), apply_toleration, annotate_runtime_guarantee, emit_preempted_event, snapshot_tolerated_pods / snapshot_node_gpu_inventory (per-node, cordoned/deleting/NotReady nodes excluded, honouring the galends/force-node-capacity node annotation; optionally node labels, sizes and per-GPU cpu/memory limits too) / snapshot_node_gpu_capacity (per-class collapse of it), get_pod_node_placement (a pod's nodeSelector + required node affinity, as a matchable NodePlacement), get_node_per_gpu_limits / get_pod_cpu_memory_requests (see **Per-GPU cpu and memory limits**)
 └── controller.py         ControllerState, QueueEntry, ManagedJob, matching, window arithmetic, Job admission planning and budget claims, preemption planning, preemption-risk forecast
 ```
 
@@ -905,7 +905,7 @@ delegation on, every candidate **waiting for capacity** whatever its cooldown
   than the pod being dropped by guard 1a before the class is ever looked at —
   then applies guard 1 (`is_gpu_gated_pending` + `class_node_counts` — see
   **Guard 1: what the scheduler can and cannot tell us** below — plus the pod's
-  own node placement, see **Pods that narrow their nodes**), guard 3
+  own size, and its node placement, see **Pods that narrow their nodes**), guard 3
   (`stuck_holder_gpu_classes`), guard 4 (`overcommitted_gpu_classes` — see
   **Guard 4: admitting what fits on an over-counted class**), and guard 5
   (per-node feasibility — see **Per-node capacity accounting** below).  Survivors become an
@@ -1283,15 +1283,24 @@ tri-state the call site already branched on:
 
 | | Condition | Outcome |
 |---|---|---|
-| `False` | `Insufficient <non-GPU-resource>`; **or** no node was rejected on *any* taint (a toleration changes nothing) and no GPU shortage named; **or** every taint the message *names* is somebody else's | **drop** — `ondemand.candidate_dropped reason=blocked_not_by_gpu_gating` |
+| `False` | no node was cordoned or rejected on *any* taint (a toleration changes nothing) and no GPU shortage named; **or** every taint the message *names* is somebody else's, with no node cordoned | **drop** — `ondemand.candidate_dropped reason=blocked_not_by_gpu_gating` |
 | `None` | no verdict at all: not Pending, no `PodScheduled`, not `Unschedulable`, or an empty message | hold, `awaiting_schedule_signal` |
-| `True` | otherwise — `Insufficient nvidia.com/gpu` outright, or nodes rejected on a taint that may be ours | proceed |
+| `True` | otherwise — `Insufficient nvidia.com/gpu` outright, or nodes rejected on a taint that may be ours, or as cordoned (settled before a node's taints are read, so they may be the class's own; 1b counts them) | proceed |
 
 Both scheduler message formats are handled: older versions name the offending
 taint inline (`untolerated taint {key=value: NoSchedule}`), current ones emit an
 anonymous count (`25 node(s) had untolerated taint(s)`).  Named taints are
 checked against `TOLERATION_KEY`; an anonymous bucket gets the benefit of the
 doubt.
+
+**A shortage of anything but GPUs is not a blocker.**  `Insufficient cpu` used to
+be the first thing 1a dropped a candidate on.  By the same filter ordering it is
+never about the pod's own class: a node that reports it got past the taint
+filter.  So a one-GPU pod asking for 40 cores was dropped because some untainted
+node had only 8 — for good, since every resync reads the same message, and with
+nothing told to its owner.  What the rule did catch, by accident, is a pod too
+big for any node; that is now asked of the right nodes (**The pod's own size**,
+below).
 
 **1b — the physical half**, since 1a establishes only that *something* we might
 tolerate is in the way.  `ControllerState.class_node_counts` (class → schedulable
@@ -1324,16 +1333,31 @@ reported under guard 1 every minute even when nobody is waiting — which is the
 documented contract of that warning, but is new for a class that never had
 hardware.
 
+**The pod's own size** — could any node it may use hold it, even empty?
+`controller.most_if_none_fits` compares everything the pod requests
+(`k8s_client.get_pod_requests`) with what each of the class's nodes has in total
+(`ControllerState.node_sizes`, from the same inventory snapshot).  A pod too big
+for all of them is **held** (`guard=1 reason=exceeds_node_size`), not dropped — a
+larger node may only be cordoned — and its owner told what it requests and the
+most any node has (`Warning` `ExceedsNodeSize`, under
+`POD_PROBLEM_EVENT_ENABLED`).  Just deleting the old rule would have been worse
+than keeping it: such a pod gets a lease, sticks under it, and trips guard 3 for
+the whole class.  GPUs are left to guard 5, and a node or resource of unknown
+size never holds a pod (fail-open).
+
 **Known limitation**, inherent to the same filter ordering: a candidate blocked
-by a *second* constraint on its own class's nodes — cpu/memory there, an
-unrelated taint, an unbindable volume — is invisible, because those nodes never
-get past the taint filter to report it.  Such a pod classifies `True`, is granted
-a lease, and stays Pending under it.  Backstops: guard 3 (a stuck holder freezes
-the class), the lease's short natural expiry, and `_teardown_ondemand_lease` when
-the pod goes away.  The pod's own node selector and required node affinity are
-the exception — the controller checks those itself, against node labels (see
-**Pods that narrow their nodes**).  **RBAC / config**: none new — 1b reuses the
-node LIST the queue tick already issues for guard 5.
+by a *second* constraint on its own class's nodes — cpu or memory in use there,
+an unrelated taint, an unbindable volume — is invisible, because those nodes
+never get past the taint filter to report it.  Such a pod classifies `True`, is
+granted a lease, and stays Pending under it.  Backstops: guard 3 (a stuck holder
+freezes the class), the lease's short natural expiry, and
+`_teardown_ondemand_lease` when the pod goes away.  Its size and its own node
+selector and required node affinity are the exceptions — the controller checks
+those itself, against the class's nodes (see **Pods that narrow their nodes** for
+the second).  Neither is checked on the reserved path: a booking's pod too big
+for every node is admitted, sticks, and trips guard 3.  **RBAC / config**: none
+new — 1b and the size check reuse the node LIST the queue tick already issues for
+guard 5.
 
 ### Defaults for pods that declare neither
 
@@ -1703,7 +1727,8 @@ Four properties are load-bearing:
 
 **RBAC / config**: none new.  `POD_PROBLEM_EVENT_ENABLED=false`
 disables `UnknownGpuClass`, `NoReservation`, `NoGpuRequest`, `ExceedsPerGpuLimit` and
-`AnnotationIgnored` (and the two placement Events of **Pods that narrow their nodes**);
+`AnnotationIgnored` (and the two placement Events of **Pods that narrow their
+nodes**, and `ExceedsNodeSize` of **Guard 1**);
 `OnDemandLeaseRejected` rides `ONDEMAND_DENIAL_EVENT_ENABLED`.  User-facing
 documentation is `docs/POD-ANNOTATIONS.md` §5.3.
 
@@ -2066,7 +2091,7 @@ inventory that tick every stuck holder counts, as it always did.
 owner's booking is admitted when the window opens and then waits for its nodes
 the ordinary way — the booking already holds the capacity, so there is no lease
 to withhold; guard 3 now ignores it if its placement explains the wait); pod
-affinity/anti-affinity, topology spread and non-GPU resources on the chosen node
+affinity/anti-affinity, topology spread and non-GPU resources in use on the chosen node
 (still invisible, per the guard-1 known limitation); `spec.nodeName` set directly
 (bypasses the scheduler, and the kubelet does not enforce `NoSchedule` taints);
 and node-aware preemption, still count-based per class.  The node map is kept
@@ -2749,7 +2774,7 @@ the claimed set and the grace re-arm path above applies.
 | `ONDEMAND_DENIAL_EVENT_REPEAT_MINUTES` | `30` | How long an **unchanged** status is suppressed before being restated on a pending pod — a lease denial or rejection, a capacity-wait notice, an admission pause, a pod-problem Event or a reservation-wait Event, which all share one throttle (the name predates all but the first) — the retry cadence is 2–5 min, and Events expire, so neither "every attempt" nor "once only" is right. A **changed** status, including a switch between any two, emits immediately regardless; `0` emits on every attempt |
 | `ONDEMAND_PAUSE_EVENT_ENABLED` | `true` | Put a `Warning` Event (`reason=OnDemandAdmissionPaused`) on every pod held by guard 1b (no schedulable node in the class), guard 3 (stuck reservation holder) or guard 4 (app-side overcommit), saying on-demand admission for its class is paused (or, for a guard-4 hold under `ONDEMAND_OVERCOMMIT_FIT`, limited) and to contact support if it persists (see **Telling the pod's owner that admission is paused**). Throttled with the denial Event, on its cadence; `false` disables |
 | `SUPPORT_CONTACT` | *(absent)* | How a pod's owner reaches support — an email address or URL — named at the end of the "contact support" suggestion in that Event and the pod-problem Events. Unset = the suggestion names no one |
-| `POD_PROBLEM_EVENT_ENABLED` | `true` | Put a `Warning` Event on a pod the controller cannot act on as written: its `gpu-class` label names no class the app knows (`UnknownGpuClass`), no reservation matches it and it does not qualify for on-demand admission (`NoReservation`), it requests no `nvidia.com/gpu` and is ignored (`NoGpuRequest`), it requests more cpu or memory than its class's nodes allow per GPU and is refused (`ExceedsPerGpuLimit`, see **Per-GPU cpu and memory limits**), one of its `galends/*` annotations was ignored (`AnnotationIgnored`) (see **Telling the pod's owner the pod itself is the problem**), or its node selector / required node affinity allows none of its class's nodes (`NoMatchingNode`) — plus a `Normal` `WaitingForNode` while the nodes it allows are all full (see **Pods that narrow their nodes**). Throttled with the denial Event, on its cadence; `false` disables |
+| `POD_PROBLEM_EVENT_ENABLED` | `true` | Put a `Warning` Event on a pod the controller cannot act on as written: its `gpu-class` label names no class the app knows (`UnknownGpuClass`), no reservation matches it and it does not qualify for on-demand admission (`NoReservation`), it requests no `nvidia.com/gpu` and is ignored (`NoGpuRequest`), it requests more cpu or memory than its class's nodes allow per GPU and is refused (`ExceedsPerGpuLimit`, see **Per-GPU cpu and memory limits**), one of its `galends/*` annotations was ignored (`AnnotationIgnored`) (see **Telling the pod's owner the pod itself is the problem**), it requests more of some resource than any node of its class has (`ExceedsNodeSize`, see **Guard 1**), or its node selector / required node affinity allows none of its class's nodes (`NoMatchingNode`) — plus a `Normal` `WaitingForNode` while the nodes it allows are all full (see **Pods that narrow their nodes**). Throttled with the denial Event, on its cadence; `false` disables |
 | `RESERVATION_WAIT_EVENT_ENABLED` | `true` | Put an Event on a pod queued for one of its owner's reservations, saying what it waits on: the window has not opened (`WaitingForReservation`, `Normal`), the owner's other pods hold its GPUs (`ReservationFull`, naming them) or it holds fewer GPUs than the pod requests (`ReservationTooSmall`) (see **Telling the pod's owner what its reservation is waiting on**). Throttled with the denial Event, on its cadence; `false` disables |
 | `NOSHOW_TIMEOUT_MINUTES` | `15` | Minutes after window opens before a reservation is declared a no-show |
 | `NOSHOW_GRACE_MINUTES` | `30` | Grace period before a booking whose window is already open is declared a no-show: one mid-window when the controller starts, or one vacated mid-window when its last holder pod ends (re-armed by `update_noshow_tracking` on the next refresh — see **In-memory state only**) |

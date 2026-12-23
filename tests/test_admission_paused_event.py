@@ -517,7 +517,9 @@ class TestCordonedClassEndToEnd:
     unable to hold anything without a test noticing.
     """
 
-    def _tick(self, monkeypatch, *, cordoned, app_knows_class=True, ready=None):
+    def _tick(
+        self, monkeypatch, *, cordoned, app_knows_class=True, ready=None, message=None
+    ):
         from tests.test_k8s_capacity import TAINT_KEY, _FakeCoreV1, _node, _taint
 
         m = _main_module(monkeypatch)
@@ -534,7 +536,10 @@ class TestCordonedClassEndToEnd:
             return []
 
         async def fake_read_pod(name, namespace):
-            return _pod(name.removeprefix("pod-"))
+            pod = _pod(name.removeprefix("pod-"))
+            if message is not None:
+                pod.status.conditions[0].message = message
+            return pod
 
         class _LeaseRecorder:
             def __init__(self):
@@ -563,6 +568,22 @@ class TestCordonedClassEndToEnd:
         assert [c["guard"] for c in rec.calls] == [1]
         # Held before the app is asked: no lease is requested for a class with
         # nowhere to run.
+        assert client.requests == []
+        assert "uid-1" in state.ondemand_candidates
+
+    @pytest.mark.parametrize("message", [
+        "0/1 nodes are available: 1 node(s) were unschedulable.",
+        "0/2 nodes are available: 1 node(s) didn't match Pod's node "
+        "affinity/selector, 1 node(s) were unschedulable.",
+    ])
+    def test_it_holds_on_what_the_scheduler_says_of_a_cordoned_class(
+        self, monkeypatch, message
+    ):
+        """A cordoned node is rejected before its taints are read, so unless some
+        other node is short of GPUs the message names neither a taint nor a GPU.
+        Guard 1a dropped the pod on that, and its owner heard nothing."""
+        state, rec, client = self._tick(monkeypatch, cordoned=True, message=message)
+        assert [c["guard"] for c in rec.calls] == [1]
         assert client.requests == []
         assert "uid-1" in state.ondemand_candidates
 

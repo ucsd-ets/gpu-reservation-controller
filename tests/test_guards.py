@@ -13,6 +13,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Optional
 
+import pytest
+
 from app.k8s_client import is_gpu_gated_pending
 
 
@@ -122,19 +124,16 @@ def test_gpu_plus_our_taint_returns_true():
     assert _verdict(pod) is True
 
 
-def test_gpu_plus_memory_returns_false():
-    msg = (
-        "0/10 nodes are available: 5 Insufficient nvidia.com/gpu, "
-        "3 Insufficient memory."
-    )
+@pytest.mark.parametrize("msg", [
+    "0/10 nodes are available: 5 Insufficient nvidia.com/gpu, 3 Insufficient memory.",
+    "0/5 nodes are available: 5 Insufficient nvidia.com/gpu, 2 Insufficient cpu.",
+    "0/10 nodes are available: 8 Insufficient nvidia.com/gpu, 2 Insufficient ephemeral-storage.",
+])
+def test_another_shortage_beside_the_gpu_one_does_not_drop(msg):
+    """The nodes short of cpu or memory are not the pod's own class's, which
+    never get past the taint filter to report it."""
     pod = _pod(conditions=[_sched_condition("False", message=msg)])
-    assert _verdict(pod) is False
-
-
-def test_gpu_plus_cpu_returns_false():
-    msg = "0/5 nodes are available: 5 Insufficient nvidia.com/gpu, 2 Insufficient cpu."
-    pod = _pod(conditions=[_sched_condition("False", message=msg)])
-    assert _verdict(pod) is False
+    assert _verdict(pod) is True
 
 
 def test_memory_only_no_gpu_returns_false():
@@ -214,22 +213,68 @@ def test_anonymous_taint_bucket_returns_true():
     assert _verdict(pod) is True
 
 
-def test_anonymous_taint_bucket_with_non_gpu_shortage_still_drops():
-    """A named non-GPU shortage outranks the benefit of the doubt."""
+def test_anonymous_taint_bucket_with_non_gpu_shortage_returns_true():
+    """The shortage is on nodes the pod is not waiting for; the taint may be ours."""
     msg = ANONYMOUS_TAINT_MSG.replace(
         "4 node(s) were unschedulable", "4 Insufficient memory"
     )
     pod = _pod(conditions=[_sched_condition("False", message=msg)])
-    assert _verdict(pod) is False
+    assert _verdict(pod) is True
 
 
-def test_gpu_message_with_ephemeral_storage_returns_false():
+# Verbatim from kube-scheduler 1.32.13 and 1.38.0 for a one-GPU pod no
+# reservation has admitted yet, on a cluster of one a100 node (64 cores, tainted)
+# and, unless noted, one untainted node of 8 cores.  Each used to be dropped
+# without a word.
+_NO_PREEMPTION = (
+    " preemption: 0/2 nodes are available: "
+    "2 Preemption is not helpful for scheduling."
+)
+
+
+@pytest.mark.parametrize("msg", [
+    pytest.param(
+        "0/2 nodes are available: 1 Insufficient cpu, 1 Insufficient nvidia.com/gpu, "
+        "1 node(s) had untolerated taint {gpu-class-reservation: a100}. preemption: "
+        "0/2 nodes are available: 1 No preemption victims found for incoming pod, "
+        "1 Preemption is not helpful for scheduling.",
+        id="40 cores, 1.32",
+    ),
+    pytest.param(
+        "0/2 nodes are available: 1 Insufficient cpu, 1 Insufficient nvidia.com/gpu, "
+        "1 node(s) had untolerated taint(s)." + _NO_PREEMPTION,
+        id="40 cores, 1.38",
+    ),
+    pytest.param(
+        "0/2 nodes are available: 1 Insufficient cpu, 1 Insufficient nvidia.com/gpu, "
+        "1 node(s) were unschedulable." + _NO_PREEMPTION,
+        id="40 cores, class cordoned",
+    ),
+    pytest.param(
+        "0/2 nodes are available: 1 node(s) didn't match Pod's node "
+        "affinity/selector, 1 node(s) were unschedulable." + _NO_PREEMPTION,
+        id="node selector, class cordoned",
+    ),
+    pytest.param(
+        "0/1 nodes are available: 1 node(s) were unschedulable. preemption: 0/1 nodes "
+        "are available: 1 Preemption is not helpful for scheduling.",
+        id="class cordoned, no other node",
+    ),
+])
+def test_a_real_message_about_other_or_cordoned_nodes_does_not_drop(msg):
+    pod = _pod(conditions=[_sched_condition("False", message=msg)])
+    assert _verdict(pod) is True
+
+
+def test_a_foreign_named_taint_beside_cordoned_nodes_returns_true():
+    """1.32 names the control plane's taint, which is not ours; the cordoned
+    nodes may still be the pod's class."""
     msg = (
-        "0/10 nodes are available: 8 Insufficient nvidia.com/gpu, "
-        "2 Insufficient ephemeral-storage."
+        "0/3 nodes are available: 1 node(s) had untolerated taint "
+        "{node-role.kubernetes.io/control-plane: }, 2 node(s) were unschedulable."
     )
     pod = _pod(conditions=[_sched_condition("False", message=msg)])
-    assert _verdict(pod) is False
+    assert _verdict(pod) is True
 
 
 def test_multiple_non_gpu_insufficient_returns_false():

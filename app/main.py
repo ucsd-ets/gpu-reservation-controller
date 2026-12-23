@@ -45,7 +45,10 @@ import socket
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from typing import AsyncIterator, Awaitable, Callable, Iterable, NamedTuple, Optional, Sequence
+from decimal import Decimal
+from typing import (
+    AsyncIterator, Awaitable, Callable, Iterable, Mapping, NamedTuple, Optional, Sequence,
+)
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse
@@ -92,6 +95,7 @@ from .controller import (
     gang_slots_lost_to_claims,
     gpu_capacity_by_class,
     gpu_pod_record,
+    most_if_none_fits,
     node_counts_by_class,
     owned_by,
     per_gpu_limit_excess,
@@ -106,6 +110,7 @@ from .k8s_client import (
     ADMITTED_AT,
     ANNOTATION_IGNORED_REASON,
     BOOKING_REFERENCE_ANNOTATION,
+    EXCEEDS_NODE_SIZE_REASON,
     EXCEEDS_PER_GPU_LIMIT_REASON,
     JOB_ADMISSION_ATTEMPT_ANNOTATION,
     JOB_ADMISSION_MODES,
@@ -197,6 +202,7 @@ from .k8s_client import (
     get_pod_node_placement,
     get_pod_runtime_guarantee_request,
     get_pod_phase,
+    get_pod_requests,
     get_pod_usage_group,
     get_unschedulable_message,
     init_k8s,
@@ -1544,6 +1550,35 @@ async def _preflight_with_fit(
         )
         return _PREFLIGHT_RETRY, None, None
 
+    # Guard 1, the pod's size: could any node it may use hold it, even empty?
+    # The scheduler's own "Insufficient cpu" says nothing about that -- it is
+    # about nodes outside the class (see is_gpu_gated_pending) -- so the class's
+    # nodes are asked.  Held and told for the reasons a pod that allows none of
+    # them is: its lease would be charged for nothing, and the pod stuck under
+    # it would trip guard 3 for the whole class.  Room taken on those nodes by
+    # other pods is not judged here.
+    requests = get_pod_requests(fresh_pod)
+    usable_nodes = allowed_nodes if allowed_nodes is not None else (class_free_by_node or {})
+    most = most_if_none_fits(requests, usable_nodes, state.node_sizes)
+    if most is not None:
+        requested, available = _node_size_phrases(requests, most)
+        log.info("%s", kv(
+            event="ondemand.candidate_held", guard=1, reason="exceeds_node_size",
+            ns=candidate.pod_namespace, **_candidate_subject(candidate),
+            clabel=candidate.gpu_class_label, nodes=len(usable_nodes),
+            detail=f"requests {requested}; nodes have {available}",
+        ))
+        candidate.next_attempt_at = _jittered_retry_at(now)
+        await _emit_placement_event(
+            config, state, uid, candidate, EXCEEDS_NODE_SIZE_REASON,
+            _exceeds_node_size_message(
+                candidate.gpu_class_label, requested, available,
+                placement if allowed_nodes is not None else None, config,
+            ),
+            now,
+        )
+        return _PREFLIGHT_RETRY, None, None
+
     # Guard 3: safety interlock — hold JIT requests for any GPU class that has
     # a stuck reservation-holder pod.  Other classes are unaffected.
     if candidate.gpu_class_label in state.stuck_holder_gpu_classes:
@@ -2656,6 +2691,52 @@ def _no_matching_node_message(
     )
 
 
+def _node_size_phrases(
+    requests: Mapping[str, Decimal], most: Mapping[str, Decimal]
+) -> tuple[str, str]:
+    """``("200 CPUs", "at most 64 CPUs")``: what a pod too big for every node of
+    its class requests, and the *most* any of them has (``most_if_none_fits``).
+
+    Names only what is over.  A pod that is over on nothing alone, because the
+    nodes with enough of one resource lack another, has all of it named.  Bytes
+    are rounded down to whole GiB, since a kubelet reports 263842940Ki.
+    """
+    over = {name for name in most if requests[name] > most[name]}
+    named = sorted(over or most)
+    requested = " and ".join(_amount_phrase(name, requests[name]) for name in named)
+    available = " and ".join(
+        _amount_phrase(name, qty - qty % 2**30 if name != "cpu" and qty >= 2**30 else qty)
+        for name, qty in ((name, most[name]) for name in named)
+    )
+    return requested, f"at most {available}" + ("" if over else ", on different nodes")
+
+
+def _exceeds_node_size_message(
+    gpu_class: str,
+    requested: str,
+    available: str,
+    placement: Optional[NodePlacement],
+    config: Config,
+) -> str:
+    """What the owner of a pod no node of its GPU class could hold reads.
+
+    *placement* is given when the pod's own node constraints narrow the class,
+    since a node they rule out may be big enough.
+    """
+    allowed = (
+        f" that its {_placement_text(placement)} allows" if placement is not None else ""
+    )
+    return (
+        f"This pod requests {requested}, more than any one schedulable node of "
+        f"GPU class {_plain(gpu_class)}{allowed} has ({available}), so it could "
+        f"not start there even with a node to itself and no on-demand lease is "
+        f"being requested for it. Lower the request and recreate the pod (every "
+        f"container counts, init containers too, and a limit stands in for an "
+        f"unset request); if it is right, a larger node may be cordoned or out of "
+        f"service, so {_support_phrase(config)}"
+    )
+
+
 def _waiting_for_node_message(
     gpu_class: str, placement: NodePlacement, gpus: int
 ) -> str:
@@ -2683,8 +2764,9 @@ async def _emit_placement_event(
     message: str,
     now: datetime,
 ) -> None:
-    """Tell the owner of a JIT candidate that its own node placement holds it
-    (``NoMatchingNode``, ``WaitingForNode``), on the pending-status throttle."""
+    """Tell the owner of a JIT candidate that no node it may use can take it
+    (``NoMatchingNode``, ``ExceedsNodeSize``, ``WaitingForNode``), on the
+    pending-status throttle."""
     if not config.pod_problem_event_enabled:
         return
     await _post_pending_status(
@@ -5934,6 +6016,7 @@ def _refresh_node_feasibility(
     inventory: Optional[dict[str, dict[str, int]]],
     node_labels: dict[str, dict[str, str]],
     now: datetime,
+    node_sizes: Optional[dict[str, dict[str, Decimal]]] = None,
 ) -> None:
     """Rebuild what guards 1b, 3, 4 and 5 read from one tolerated-pod snapshot
     (LISTed no earlier than *taken_at*) and one node inventory (``None`` when
@@ -5955,11 +6038,11 @@ def _refresh_node_feasibility(
         },
         taken_at,
     )
-    # Guards 1 and 5: free GPUs per node, per class, and node labels -- the
-    # per-node detail a pod with a node placement is measured against, and its
-    # collapse to the largest single-node opening.
+    # Guards 1 and 5: free GPUs per node, per class, and node labels and sizes --
+    # the per-node detail a pod with a node placement is measured against, and
+    # its collapse to the largest single-node opening.
     if inventory is not None:
-        state.install_node_inventory(inventory, node_labels)
+        state.install_node_inventory(inventory, node_labels, node_sizes)
     free_by_node = state.node_free_by_node_class if inventory is not None else None
 
     # Guard 3: refresh safety interlock from the same snapshot.  A holder kept
@@ -6071,9 +6154,11 @@ async def _seed_node_feasibility(state: ControllerState, config: Config) -> None
     taken_at = datetime.now(timezone.utc)
     node_labels: dict[str, dict[str, str]] = {}
     node_limits: dict[str, dict[str, dict]] = {}
+    node_sizes: dict[str, dict[str, Decimal]] = {}
     try:
         inventory = await snapshot_node_gpu_inventory(
-            TOLERATION_KEY, labels_out=node_labels, limits_out=node_limits
+            TOLERATION_KEY, labels_out=node_labels, limits_out=node_limits,
+            sizes_out=node_sizes,
         )
     except Exception as exc:  # noqa: BLE001
         log.warning("%s", kv(event="startup.node_feasibility_failed", err=exc), exc_info=True)
@@ -6091,7 +6176,7 @@ async def _seed_node_feasibility(state: ControllerState, config: Config) -> None
         return
     _refresh_node_feasibility(
         state, config, snapshot, taken_at, inventory, node_labels,
-        datetime.now(timezone.utc),
+        datetime.now(timezone.utc), node_sizes,
     )
     log.info("%s", kv(
         event="startup.node_feasibility", classes=len(inventory),
@@ -6295,13 +6380,15 @@ async def _run_queue_tick(
     inventory: Optional[dict[str, dict[str, int]]] = None
     node_labels: dict[str, dict[str, str]] = {}
     node_limits: dict[str, dict[str, dict]] = {}
+    node_sizes: dict[str, dict[str, Decimal]] = {}
     # Job admission reads the per-node maps too (whether a Job's pods fit at
     # once), on demand or not -- and the per-GPU limits bind every path, so
     # the LIST is taken whatever either flag says.
     if snapshot is not None:
         try:
             inventory = await snapshot_node_gpu_inventory(
-                TOLERATION_KEY, labels_out=node_labels, limits_out=node_limits
+                TOLERATION_KEY, labels_out=node_labels, limits_out=node_limits,
+                sizes_out=node_sizes,
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("%s", kv(
@@ -6314,7 +6401,9 @@ async def _run_queue_tick(
     if snapshot is not None:
         # *now* was read before the pod LIST went out, so it bounds the
         # snapshot from below, which is what the rebuild needs.
-        _refresh_node_feasibility(state, config, snapshot, now, inventory, node_labels, now)
+        _refresh_node_feasibility(
+            state, config, snapshot, now, inventory, node_labels, now, node_sizes
+        )
         _warn_unbound_leases(state, now)
 
     to_remove: list[str] = []

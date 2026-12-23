@@ -7,7 +7,8 @@ Public surface
 --------------
 init_k8s(kubeconfig_path, strict_tls_verify)  — load credentials once at startup
 get_pod_gpu_count(pod)                       — sum nvidia.com/gpu requests
-get_pod_cpu_memory_requests(pod)             — cpu/memory a pod requests, summed as the scheduler sums them
+get_pod_requests(pod)                        — every resource a pod requests, summed as the scheduler sums them
+get_pod_cpu_memory_requests(pod)             — the cpu/memory in it
 get_pod_booking_reference(pod)               — read galends/booking-reference annotation
 get_pod_usage_group(pod)                     — read galends/usage-group annotation (JIT lease group)
 get_pod_annotation_problems(pod, ...)        — job-input annotations the controller will ignore, and why
@@ -20,7 +21,7 @@ snapshot_tolerated_pods(tol_key)             — one LIST → occupancy + claims
 get_node_forced_gpu_capacity(node)           — read galends/force-node-capacity annotation
 get_node_per_gpu_limits(node)                — read galends/max-cpu-per-gpu / max-memory-per-gpu (label or annotation)
 node_exclusion_reason(node)                  — why a node's GPUs are not placeable (cordoned/deleting/NotReady)
-snapshot_node_gpu_inventory(taint_key)       — one LIST → allocatable GPUs per class, per node (and labels / per-GPU limits)
+snapshot_node_gpu_inventory(taint_key)       — one LIST → allocatable GPUs per class, per node (and labels / per-GPU limits / sizes)
 snapshot_node_gpu_capacity(taint_key)        — per-class collapse of the inventory (preemption planning)
 apply_toleration(...)                        — PATCH a pod to add toleration + booking annotation
 PodWatcher                                   — async-generator based pod event stream
@@ -410,10 +411,9 @@ def _as_quantity(raw) -> Optional[Decimal]:
     return qty
 
 
-def _cpu_memory_requested(resources) -> dict[str, Decimal]:
-    """The cpu and memory one ``resources`` block requests -- a container's, or
-    the pod-level ``spec.resources`` -- with a limit standing in for an absent
-    request.
+def _amounts_requested(resources) -> dict[str, Decimal]:
+    """What one ``resources`` block requests -- a container's, or the pod-level
+    ``spec.resources`` -- with a limit standing in for an absent request.
 
     That fallback is the API server's own defaulting: a pod is stored with each
     limit copied into any request left unset, so a pod read from the API never
@@ -426,7 +426,7 @@ def _cpu_memory_requested(resources) -> dict[str, Decimal]:
     requests = getattr(resources, "requests", None) or {}
     limits = getattr(resources, "limits", None) or {}
     out: dict[str, Decimal] = {}
-    for name in PER_GPU_RESOURCES:
+    for name in {**limits, **requests}:
         raw = requests.get(name)
         qty = _as_quantity(raw if raw is not None else limits.get(name))
         if qty is not None and qty > 0:
@@ -445,8 +445,8 @@ def _peak_amounts(total: dict[str, Decimal], other: dict[str, Decimal]) -> None:
             total[name] = qty
 
 
-def get_pod_cpu_memory_requests(pod) -> dict[str, Decimal]:
-    """What *pod* requests of cpu and memory, summed the way kube-scheduler sums it.
+def get_pod_requests(pod) -> dict[str, Decimal]:
+    """What *pod* requests of each resource, summed the way kube-scheduler sums it.
 
     The regular containers plus every sidecar (an init container with
     ``restartPolicy: Always``, which runs for the pod's whole life), against the
@@ -471,11 +471,11 @@ def get_pod_cpu_memory_requests(pod) -> dict[str, Decimal]:
         return {}
     total: dict[str, Decimal] = {}
     for container in getattr(spec, "containers", None) or []:
-        _add_amounts(total, _cpu_memory_requested(getattr(container, "resources", None)))
+        _add_amounts(total, _amounts_requested(getattr(container, "resources", None)))
     sidecars: dict[str, Decimal] = {}
     init_peak: dict[str, Decimal] = {}
     for container in getattr(spec, "init_containers", None) or []:
-        requested = _cpu_memory_requested(getattr(container, "resources", None))
+        requested = _amounts_requested(getattr(container, "resources", None))
         if getattr(container, "restart_policy", None) == "Always":
             _add_amounts(total, requested)
             _add_amounts(sidecars, requested)
@@ -485,8 +485,14 @@ def get_pod_cpu_memory_requests(pod) -> dict[str, Decimal]:
             _add_amounts(running, sidecars)
         _peak_amounts(init_peak, running)
     _peak_amounts(total, init_peak)
-    total.update(_cpu_memory_requested(getattr(spec, "resources", None)))
+    total.update(_amounts_requested(getattr(spec, "resources", None)))
     return total
+
+
+def get_pod_cpu_memory_requests(pod) -> dict[str, Decimal]:
+    """The cpu and memory in ``get_pod_requests``: what a per-GPU limit bounds."""
+    requests = get_pod_requests(pod)
+    return {name: requests[name] for name in PER_GPU_RESOURCES if name in requests}
 
 
 def get_pod_booking_reference(pod) -> Optional[str]:
@@ -800,8 +806,9 @@ def _pod_has_any_reservation_toleration(pod, toleration_key: str) -> bool:
 # Filter plugins in a fixed order and records only the *first* one that rejects
 # a given node, so a node knocked out by TaintToleration never reaches
 # NodeResourcesFit — the constraint that shapes everything below.
-_INSUFFICIENT_RE = re.compile(r"Insufficient (\S+)")
 _TAINT_BUCKET_RE = re.compile(r"untolerated taint")
+# A cordoned node is rejected earlier still, before its taints are read.
+_CORDONED_BUCKET_RE = re.compile(r"were unschedulable")
 # Older kube-scheduler named the offending taint inline —
 # "had untolerated taint {key=value: NoSchedule}" — while current versions emit
 # an anonymous count ("25 node(s) had untolerated taint(s)").  Both are handled.
@@ -829,29 +836,35 @@ def is_gpu_gated_pending(pod, taint_key: str) -> Optional[bool]:
         ``True``  — the scheduler has ruled and named no blocker the controller
                     cannot fix.  Either GPU shortage is named outright (a class
                     whose nodes are untainted), or nodes were rejected on an
-                    untolerated taint that may well be ours.  Proceed.
-        ``False`` — confirmed blocker we cannot fix: an ``Insufficient
-                    <non-GPU-resource>``; or no node was rejected on *any*
-                    taint (so our toleration changes nothing) with no GPU
-                    shortage named either; or every taint the message names is
-                    somebody else's.  Drop the candidate.
+                    untolerated taint that may well be ours, or as cordoned --
+                    they may be the class's own, which guard 1b counts.  Proceed.
+        ``False`` — confirmed blocker we cannot fix: no node was cordoned or
+                    rejected on *any* taint (so our toleration changes nothing)
+                    with no GPU shortage named either; or every taint the
+                    message names is somebody else's.  Drop the candidate.
         ``None``  — no scheduling verdict yet: the pod is not Pending, carries
                     no ``PodScheduled`` condition, is not ``Unschedulable``, or
                     the message is empty.  Keep the candidate and retry; this
                     is the transient case the MODIFIED fast path in
                     ``pod_watch_loop`` exists to shorten.
 
+    A shortage of anything but GPUs — ``Insufficient cpu`` — is **not** one of
+    those blockers, by the same filter ordering: the nodes it counts got past
+    the taint filter, so they are not the pod's own class's.  Reading it as one
+    dropped a GPU pod asking for 40 cores, for good and without a word to its
+    owner, because an unrelated general-purpose node had only 8.
+
     **Known limitation**, inherent to the filter ordering above: a candidate
-    blocked by a *second* constraint on its own class's nodes — insufficient
-    cpu/memory there, an unrelated taint, an unsatisfiable volume — is
-    invisible here, because those nodes never get past the taint filter to
-    report it.  Such a pod classifies ``True``, is granted a lease, and stays
-    Pending under it.  The backstops are guard 3 (a stuck holder freezes the
-    class), the lease's own short expiry, and ``_teardown_ondemand_lease``.
-    The pod's own node selector and required node affinity are the one second
-    constraint the controller checks for itself, against node labels
-    (``get_pod_node_placement``), since the scheduler cannot report on them
-    here either.
+    blocked by a *second* constraint on its own class's nodes — cpu or memory
+    in use there, an unrelated taint, an unsatisfiable volume — is invisible
+    here, because those nodes never get past the taint filter to report it.
+    Such a pod classifies ``True``, is granted a lease, and stays Pending under
+    it.  The backstops are guard 3 (a stuck holder freezes the class), the
+    lease's own short expiry, and ``_teardown_ondemand_lease``.  Two such
+    constraints the controller checks for itself, against the class's nodes:
+    the pod's node selector and required node affinity
+    (``get_pod_node_placement``), and whether any of those nodes is big enough
+    to hold it at all (``get_pod_requests``).
     """
     if get_pod_phase(pod) != "Pending":
         return None
@@ -867,18 +880,17 @@ def is_gpu_gated_pending(pod, taint_key: str) -> Optional[bool]:
     if not message:
         return None
 
-    # (1) Any non-GPU resource shortage rules the pod out, even when GPU is
-    # also short — our toleration alone cannot help it.  Strip trailing
-    # punctuation from the match: the scheduler appends commas and periods
-    # (e.g. "Insufficient nvidia.com/gpu, 3 Insufficient memory.").
-    for m in _INSUFFICIENT_RE.finditer(message):
-        if m.group(1).rstrip(".,;)") != "nvidia.com/gpu":
-            return False
-
-    # (2) GPU shortage named outright — the unambiguous case, and the only one
+    # (1) GPU shortage named outright — the unambiguous case, and the only one
     # the pre-taint-aware version of this guard could recognise.  It still
     # occurs for a class whose nodes carry no reservation taint.
     if "Insufficient nvidia.com/gpu" in message:
+        return True
+
+    # (2) Some nodes are cordoned.  That is decided before a node's taints are
+    # read, so a class with every node cordoned shows up only here, never as a
+    # taint.  Guard 1b knows whether the class has a node left, and holds the
+    # pod and tells its owner if not.
+    if _CORDONED_BUCKET_RE.search(message):
         return True
 
     # (3) No node was rejected on a taint at all, and no GPU shortage was
@@ -1726,6 +1738,7 @@ async def snapshot_node_gpu_inventory(
     *,
     labels_out: Optional[dict[str, dict[str, str]]] = None,
     limits_out: Optional[dict[str, dict[str, dict[str, Decimal]]]] = None,
+    sizes_out: Optional[dict[str, dict[str, Decimal]]] = None,
 ) -> dict[str, dict[str, int]]:
     """Return allocatable GPUs per GPU-class label, broken down **per node**.
 
@@ -1755,6 +1768,11 @@ async def snapshot_node_gpu_inventory(
     every node the inventory records, from the same LIST, so a pod's node
     selector can be checked against exactly the nodes counted here without a
     second one.
+
+    When *sizes_out* is given, it is filled with ``{node_name: {resource:
+    allocatable}}`` for the same nodes: everything each reports but
+    *gpu_resource*, which the inventory itself counts.  It says whether a node
+    could hold a pod if it were empty, not whether it has room now.
 
     When *limits_out* is given, it is filled with ``{gpu_class: {node_name:
     per-GPU limits}}`` (``get_node_per_gpu_limits``; ``{}`` for a node that
@@ -1810,6 +1828,11 @@ async def snapshot_node_gpu_inventory(
             labels_out[node.metadata.name] = dict(
                 getattr(node.metadata, "labels", None) or {}
             )
+        if sizes_out is not None:
+            sizes_out[node.metadata.name] = {
+                name: qty for name, raw in allocatable.items()
+                if name != gpu_resource and (qty := _as_quantity(raw)) is not None
+            }
     # The inventory is a nested map, so it is fanned out to one line per class
     # rather than emitted as a dict inside a single field.
     for _cls, _nodes in sorted(inventory.items()):
@@ -2393,7 +2416,7 @@ async def emit_admission_paused_event(
 # Events telling a pending pod's owner why it is not running yet, whose
 # message ``main`` renders -- the siblings of OnDemandLeaseDenied and
 # OnDemandAdmissionPaused, which report the app refusing or a class being
-# paused.  The first seven say something *about the pod* stops the controller
+# paused.  The first eight say something *about the pod* stops the controller
 # admitting it; the rest, that it is waiting -- for a reservation it is queued
 # on, for room on the nodes it asked for, or for GPU capacity the app gave to
 # requests ahead of it.  Each reason maps to the Event's
@@ -2406,6 +2429,7 @@ NO_GPU_REQUEST_REASON = "NoGpuRequest"
 EXCEEDS_PER_GPU_LIMIT_REASON = "ExceedsPerGpuLimit"
 ANNOTATION_IGNORED_REASON = "AnnotationIgnored"
 NO_MATCHING_NODE_REASON = "NoMatchingNode"
+EXCEEDS_NODE_SIZE_REASON = "ExceedsNodeSize"
 WAITING_FOR_NODE_REASON = "WaitingForNode"
 WAITING_FOR_CAPACITY_REASON = "WaitingForCapacity"
 WAITING_FOR_RESERVATION_REASON = "WaitingForReservation"
@@ -2434,6 +2458,7 @@ _PENDING_POD_EVENTS: dict[str, tuple[str, str, str]] = {
     EXCEEDS_PER_GPU_LIMIT_REASON: ("Warning", "AdmitPod", "gpu-per-gpu-limit-"),
     ANNOTATION_IGNORED_REASON: ("Warning", "ReadAnnotations", "gpu-annotation-ignored-"),
     NO_MATCHING_NODE_REASON: ("Warning", "RequestOnDemandLease", "gpu-no-matching-node-"),
+    EXCEEDS_NODE_SIZE_REASON: ("Warning", "RequestOnDemandLease", "gpu-exceeds-node-size-"),
     # Normal, like WaitingForReservation: the owner chose the nodes, and they
     # are busy -- nothing is wrong.
     WAITING_FOR_NODE_REASON: ("Normal", "RequestOnDemandLease", "gpu-node-wait-"),
@@ -2506,6 +2531,8 @@ async def emit_pending_pod_event(
       was invalid, or asks for something this deployment does not offer.
     - ``NoMatchingNode`` -- its node selector or required node affinity allows
       none of its GPU class's schedulable nodes, so no lease is requested.
+    - ``ExceedsNodeSize`` -- it requests more cpu, memory or another resource
+      than any schedulable node of its GPU class has, so no lease is requested.
 
     Or it is waiting for room on the nodes its node selector or affinity allows
     (``Normal``):

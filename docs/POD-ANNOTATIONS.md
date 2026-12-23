@@ -556,9 +556,9 @@ a deletion no warning announces (below),
 when the GPUs free went to requests ahead of it — §5.1 —
 `OnDemandAdmissionPaused` when on-demand admission for the pod's GPU class is
 on hold — §5.2 — `OnDemandLeaseRejected`, `UnknownGpuClass`,
-`NoReservation`, `AnnotationIgnored` and `NoMatchingNode` when something about
-the pod itself needs fixing, and `WaitingForNode` while it waits for room on the
-nodes it asked for — §5.3 — and `WaitingForReservation`, `ReservationFull` and
+`NoReservation`, `AnnotationIgnored`, `NoMatchingNode` and `ExceedsNodeSize` when
+something about the pod itself needs fixing, and `WaitingForNode` while it waits
+for room on the nodes it asked for — §5.3 — and `WaitingForReservation`, `ReservationFull` and
 `ReservationTooSmall` while the pod waits for one of your reservations — §5.4).
 These are richer
 than the annotations but need Kubernetes API access to read, so they are for
@@ -726,7 +726,7 @@ begins.
 
 ### 5.3 When the pod itself needs fixing
 
-§5.1 and §5.2 report things outside the pod.  These seven report the pod: the
+§5.1 and §5.2 report things outside the pod.  These eight report the pod: the
 controller cannot act on it *as written*, and waiting will not change that —
 the pod has to be corrected (usually: fix it and recreate it) or, if it looks
 right, reported to support.
@@ -740,6 +740,7 @@ right, reported to support.
 | `NoReservation` | No reservation matches the pod, and it does not qualify for on-demand admission either, so nothing will ever admit it as it stands. The Event gives every reason — on-demand admission is not enabled on this cluster; or the pod has no (or an invalid) `galends/minimum-runtime-seconds`; or it names no usage group — and names any booking you hold that the pod narrowly misses: the right class under another usage group, or another class. |
 | `AnnotationIgnored` | One of the pod's `galends/*` annotations was invalid, or asks for something this cluster does not offer, and was ignored in a way that changes what happens: the cluster's default minimum runtime is used instead of yours, or the pod is admitted with a guaranteed runtime (charged like any on-demand lease) instead of on a best-effort basis.  A pod that waits for its reservation instead of being admitted now because of one is told in its §5.4 Event instead. |
 | `NoMatchingNode` | The pod's `nodeSelector`, or the required part of its node affinity, rules out every schedulable node of its GPU class — a mistyped host name, a hardware label the class does not have, or a node that is cordoned or down — so it could not start there and no on-demand lease is requested for it. The Event quotes the constraint, and names any other GPU class whose nodes it *does* match, since asking for one class's hardware under another's `gpu-class` label is a common cause. The controller keeps checking on its queue interval (5 minutes by default), so a pod waiting on a cordoned or down node goes ahead once the node is back. |
+| `ExceedsNodeSize` | The pod requests more cpu, memory or another resource than any schedulable node of its GPU class has in total, so it could not start there even with a node to itself, and no on-demand lease is requested for it. The Event says what the pod requests and the most any node has. Lower the request and recreate the pod; every container counts, as for `ExceedsPerGpuLimit`. Leave some room below the node's figure, since system pods use part of it. A pod that fits only a node that is cordoned or down goes ahead once the node is back. |
 
 ```console
 $ kubectl describe pod my-training-job
@@ -764,9 +765,9 @@ Events:
   `NoReservation` are only reported once the controller has the reservation
   service's full class list and reservation list — so a pod created while the
   service is unreachable is told nothing rather than something false.
-  `NoMatchingNode` likewise waits for the controller's first look at the
-  cluster's nodes, and a constraint it cannot evaluate (an operator Kubernetes
-  itself would reject) is treated as no constraint at all.
+  `NoMatchingNode` and `ExceedsNodeSize` likewise wait for the controller's first
+  look at the cluster's nodes, and a constraint it cannot evaluate (an operator
+  Kubernetes itself would reject) is treated as no constraint at all.
 
 **A pod that narrows its nodes but can run on some of them** is not a problem
 to fix, so it is told with a `Normal` Event instead:
@@ -863,9 +864,10 @@ is expected in these cases:
   at it.
 - **The scheduler has not ruled on it yet** — the first few seconds after it is
   created.
-- **The scheduler named something no reservation can fix** — `Insufficient cpu`
-  or `memory`, a volume that cannot bind. The
-  controller steps aside and kube-scheduler's own `FailedScheduling` Event is
+- **The scheduler named something no reservation can fix** — a volume that
+  cannot bind, for example. (`Insufficient cpu` or `memory` is not one: it is about
+  nodes outside the pod's GPU class.) The controller steps aside and
+  kube-scheduler's own `FailedScheduling` Event is
   the one that says what is wrong; the controller looks at the pod again at its
   next resync, roughly every 10 minutes.
 - **No single node has room for it.** A pod asking for 2 or more GPUs — or any
