@@ -221,6 +221,34 @@ def placement_stall_reason(
     return None
 
 
+def most_if_none_fits(
+    requests: Mapping[str, Decimal],
+    nodes: Iterable[str],
+    node_sizes: Mapping[str, Mapping[str, Decimal]],
+) -> Optional[dict[str, Decimal]]:
+    """The most any of *nodes* has of each resource in *requests*, if none of them
+    could hold all of it even empty; ``None`` when one could.
+
+    *node_sizes* is what each node has in total
+    (``k8s_client.snapshot_node_gpu_inventory``'s ``sizes_out``), not what is
+    free, so an answer means the pod can never start on these nodes, not that it
+    has to wait for room.  Fail-open: a node whose size is not known, or that
+    does not report a resource, is taken to have enough, and with no nodes there
+    is nothing to conclude.  Pure.
+    """
+    sizes = [node_sizes.get(node, {}) for node in nodes]
+    if not sizes or any(
+        all(qty <= size.get(name, qty) for name, qty in requests.items())
+        for size in sizes
+    ):
+        return None
+    return {
+        name: max(size[name] for size in sizes if name in size)
+        for name in requests
+        if any(name in size for size in sizes)
+    }
+
+
 def gpu_capacity_by_class(
     capacity_by_node_class: dict[str, dict[str, int]],
 ) -> dict[str, int]:
@@ -350,14 +378,14 @@ _BYTE_SUFFIXES = tuple(sorted(
 def format_quantity(resource: str, qty: Decimal) -> str:
     """*qty* of *resource* as a person would write it back: ``64Gi``, ``7.5``.
 
-    Memory takes the largest unit that divides it exactly, so ``2 x 64Gi``
-    reads ``128Gi`` rather than ``137438953472`` and ``64G`` stays ``64G``.
-    Anything else is a plain decimal without trailing zeros (``7500m`` of cpu
-    reads ``7.5``).  The single rendering both log lines and Event messages
-    use, so the two agree, and stable for the same value however it was
+    Memory, and everything else but cpu, takes the largest unit that divides it
+    exactly, so ``2 x 64Gi`` reads ``128Gi`` rather than ``137438953472`` and
+    ``64G`` stays ``64G``.  Cpu is a plain decimal without trailing zeros
+    (``7500m`` reads ``7.5``).  The single rendering both log lines and Event
+    messages use, so the two agree, and stable for the same value however it was
     written.  Pure.
     """
-    if resource == "memory":
+    if resource != "cpu":
         for suffix, factor in _BYTE_SUFFIXES:
             if qty >= factor and qty % factor == 0:
                 return f"{qty // factor}{suffix}"
@@ -1511,6 +1539,12 @@ class ControllerState:
         # a class or node absent from either is unknown and never blocks.
         self.node_free_by_node_class: dict[str, dict[str, int]] = {}
         self.node_labels: dict[str, dict[str, str]] = {}
+
+        # What each of those nodes has in total of every resource but GPUs,
+        # from the same snapshot (guard 1 for a pod no node could hold even
+        # empty; see most_if_none_fits).  A node or resource absent from it is
+        # unknown and never blocks.
+        self.node_sizes: dict[str, dict[str, Decimal]] = {}
 
         # What node_free_by_node_class and node_free_by_class are derived from,
         # kept so the two stay current *between* node snapshots.  node_inventory is allocatable GPUs per
@@ -3202,8 +3236,9 @@ class ControllerState:
         self,
         inventory: dict[str, dict[str, int]],
         node_labels: dict[str, dict[str, str]],
+        node_sizes: Optional[dict[str, dict[str, Decimal]]] = None,
     ) -> None:
-        """Adopt a good node snapshot: allocatable per node, and node labels.
+        """Adopt a good node snapshot: allocatable per node, node labels and sizes.
 
         Replaces ``node_free_by_node_class`` / ``node_free_by_class`` wholesale
         -- a class the snapshot no longer lists leaves both -- re-deriving them
@@ -3212,6 +3247,7 @@ class ControllerState:
         """
         self.node_inventory = {c: dict(nodes) for c, nodes in inventory.items()}
         self.node_labels = node_labels
+        self.node_sizes = node_sizes or {}
         free = node_free_from_pods(self.node_inventory, self.gpu_pods.values())
         self.node_free_by_node_class = free
         self.node_free_by_class = largest_node_free_by_class(free)

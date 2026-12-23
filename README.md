@@ -228,11 +228,10 @@ reservation rather than creating a duplicate.
 
 **Scheduling verdict (guard 1)** — before requesting a lease the controller
 reads the pod's `PodScheduled` condition and drops any candidate the scheduler
-rules out for a reason a lease cannot fix: an `Insufficient <non-GPU-resource>`,
-a failure where *no* node was rejected on a taint at all (so adding a toleration
-changes nothing), or one where every taint the message names belongs to somebody
-else.  A pod with no verdict yet is held briefly and re-attempted the moment the
-scheduler records one.
+rules out for a reason a lease cannot fix: a failure where *no* node was cordoned
+or rejected on a taint at all (so adding a toleration changes nothing), or one
+where every taint the message names belongs to somebody else.  A pod with no
+verdict yet is held briefly and re-attempted the moment the scheduler records one.
 
 What it deliberately does **not** require is the string `Insufficient
 nvidia.com/gpu`.  GPU nodes carry `gpu-class-reservation=<class>:NoSchedule`, a
@@ -240,7 +239,9 @@ candidate does not tolerate that yet, and kube-scheduler's `TaintToleration`
 filter runs ahead of `NodeResourcesFit` — so the pod's own class's nodes are
 rejected on the taint and never report a GPU verdict at all.  Requiring it held
 every candidate at "indeterminate" indefinitely on exactly the clusters this
-controller is built for.  The corresponding *physical* check is that the class
+controller is built for.  For the same reason `Insufficient cpu`, or a shortage of
+anything else, does not drop a pod: it is about nodes outside the pod's class.
+The corresponding *physical* check is that the class
 has at least one schedulable, Ready node carrying its taint (same per-node
 inventory guard 5 uses); a fully drained class is held, not dropped, since nodes come
 back, and a class with no data yet does not block (fail-open).  "Fully drained"
@@ -250,16 +251,18 @@ explicitly, as zero when none of its nodes are schedulable.  A label the app
 does not know, or no successful snapshot yet, still counts as no data.
 
 The residual gap is inherent to the same filter ordering: a candidate blocked by
-a *second* constraint on its own class's nodes — cpu/memory there, an unrelated
-taint, an unbindable volume — cannot be seen, because those nodes never get past
-the taint filter to report it.  Such a pod is granted a lease and stays Pending
-under it; guard 3, the lease's short expiry and the pod-teardown cancel are the
+a *second* constraint on its own class's nodes — cpu or memory in use there, an
+unrelated taint, an unbindable volume — cannot be seen, because those nodes never
+get past the taint filter to report it.  Such a pod is granted a lease and stays
+Pending under it; guard 3, the lease's short expiry and the pod-teardown cancel are the
 backstops.
 
-The one second constraint the controller *does* check itself is the pod's own
-`nodeSelector` and required node affinity — a host name, a hardware label —
-against the labels of the class's nodes, taken from the node LIST it already
-does for guard 5.  A pod allowing none of the class's nodes is held and told
+Two such constraints the controller *does* check itself, against the class's
+nodes as the LIST it already does for guard 5 reports them.  One is the pod's
+size: a pod requesting more cpu, memory or anything else than any of those nodes
+has in total is held and told (`ExceedsNodeSize`).  The other is its own
+`nodeSelector` and required node affinity — a host name, a hardware label.  A pod
+allowing none of the class's nodes is held and told
 (`NoMatchingNode`); one whose allowed nodes are all short of its GPUs is held
 until one has room, at any GPU count, and told (`WaitingForNode`).  Either way
 no lease is requested for a pod that could not start under it.  A constraint
@@ -306,7 +309,7 @@ way — that is the cluster being full, not a fault.
 `ONDEMAND_PAUSE_EVENT_ENABLED=false` disables it.  See
 [`docs/POD-ANNOTATIONS.md` §5.2](docs/POD-ANNOTATIONS.md).
 
-**Telling the pod's owner the pod itself is the problem** — four more
+**Telling the pod's owner the pod itself is the problem** — five more
 `Warning` Events cover a pod the controller cannot act on *as written*, which
 used to reach only the controller's log (or not even that):
 
@@ -331,6 +334,9 @@ used to reach only the controller's log (or not even that):
   Its `Normal` sibling `WaitingForNode` says the nodes it allows are all short
   of its GPUs right now, and that widening the constraint would let it use the
   rest of the class.
+- `ExceedsNodeSize` — the pod requests more cpu, memory or another resource than
+  any schedulable node of its class has, so it could never start and no lease is
+  requested; the Event says what it requests and the most any node has.
 
 The first two are said only once the controller holds the data that makes them
 true — a full reservation fetch, and the app's complete class list — never while
@@ -338,7 +344,7 @@ the reservation app is unreachable at startup.  All of these Events and the two
 above share one throttle, which now keeps what was told **per pod** (not per
 on-demand candidate), so a pod keeps one story whichever path holds it; an
 ignored annotation runs on a separate track so it never alternates with the
-hold.  `POD_PROBLEM_EVENT_ENABLED=false` disables these four and
+hold.  `POD_PROBLEM_EVENT_ENABLED=false` disables these five and
 `WaitingForNode`.  See
 [`docs/POD-ANNOTATIONS.md` §5.3](docs/POD-ANNOTATIONS.md).
 
@@ -620,7 +626,7 @@ All settings are supplied via environment variables.
 | `ONDEMAND_DENIAL_EVENT_REPEAT_MINUTES` | no | `30` | How long an **unchanged** status is suppressed before being restated on a pending pod — a lease denial or rejection, an admission pause (`ONDEMAND_PAUSE_EVENT_ENABLED`), a pod-problem Event (`POD_PROBLEM_EVENT_ENABLED`) or a reservation-wait Event (`RESERVATION_WAIT_EVENT_ENABLED`); the name predates all but the first. The retry cadence is 2–5 min, so without this a blocked pod would accumulate a new Event every few minutes; the repeat still fires because Events expire, and a pod that is still stuck should still say so. A status that **changes** — including a switch between any two of them — is emitted immediately regardless. `0` emits on every attempt |
 | `ONDEMAND_PAUSE_EVENT_ENABLED` | no | `true` | Put a `Warning` Kubernetes Event (`reason=OnDemandAdmissionPaused`) on every pod held by a class-level on-demand gate — no schedulable node in the class (guard 1b), a stuck reservation holder (guard 3) or an app-side capacity overcommit (guard 4) — saying why it is still Pending and suggesting its owner contact support if it persists. Throttled with the denial Event above, on the same cadence. Informational only. Set to `false` to disable |
 | `SUPPORT_CONTACT` | no | *(absent)* | How a pod's owner reaches support — an email address or URL — named at the end of that suggestion (`If this persists, contact support: <value>`), and of the pod-problem Events below. Keep it short: it is part of every such Event. Unset, the suggestion names no one |
-| `POD_PROBLEM_EVENT_ENABLED` | no | `true` | Put a `Warning` Kubernetes Event on a pod the controller cannot act on as written: its `gpu-class` label names no class the reservation app knows (`reason=UnknownGpuClass`), no reservation matches it and it does not qualify for on-demand admission (`reason=NoReservation`), one of its `galends/*` annotations was ignored (`reason=AnnotationIgnored`), or its node selector / required node affinity allows none of its class's nodes (`reason=NoMatchingNode`); plus the `Normal` `reason=WaitingForNode` while the nodes it allows are all full. Throttled with the denial Event above, on the same cadence. Informational only. Set to `false` to disable |
+| `POD_PROBLEM_EVENT_ENABLED` | no | `true` | Put a `Warning` Kubernetes Event on a pod the controller cannot act on as written: its `gpu-class` label names no class the reservation app knows (`reason=UnknownGpuClass`), no reservation matches it and it does not qualify for on-demand admission (`reason=NoReservation`), one of its `galends/*` annotations was ignored (`reason=AnnotationIgnored`), it requests more of some resource than any node of its class has (`reason=ExceedsNodeSize`), or its node selector / required node affinity allows none of its class's nodes (`reason=NoMatchingNode`); plus the `Normal` `reason=WaitingForNode` while the nodes it allows are all full. Throttled with the denial Event above, on the same cadence. Informational only. Set to `false` to disable |
 | `RESERVATION_WAIT_EVENT_ENABLED` | no | `true` | Put a Kubernetes Event on a pod queued for one of its owner's reservations, saying what it waits on: the window has not opened (`reason=WaitingForReservation`, a `Normal` Event), the owner's other pods hold its GPUs, which are named (`reason=ReservationFull`), or it holds fewer GPUs than the pod requests (`reason=ReservationTooSmall`). Throttled with the denial Event above, on the same cadence. Informational only. Set to `false` to disable |
 | `BEST_EFFORT_ENABLED` | no | `false` | Honour a pod's `galends/runtime-guarantee: none` annotation by admitting it under a zero-length, zero-SU `kind="best_effort"` reservation rather than a guaranteed lease — no runtime guarantee, no Service Units, preemptible from the first second. Requires an app build serving the best-effort create shape; `false` ignores the annotation entirely |
 | `ONDEMAND_DELEGATE_ADMISSION` | no | `true` | Let the reservation app decide which pending pods get on-demand GPUs, and in what order (`POST /api/reservations/ondemand-admission`): it ranks the batch by how much of its allocation each usage group and cohort holds — asks within their allocation ahead of asks that must borrow — and withholds the rest with a reason the pod is told. `false` is the rollback: every due candidate is granted in creation order, as it also is whenever the app cannot be asked |

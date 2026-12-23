@@ -438,6 +438,9 @@ class TestArithmetic:
         ("cpu", D("7.500"), "7.5"),
         ("cpu", D("1E+1"), "10"),
         ("cpu", D("0.25"), "0.25"),
+        ("cpu", D(1000), "1000"),
+        ("ephemeral-storage", D(2048 * GI), "2Ti"),
+        ("example.com/nic", D(2), "2"),
     ])
     def test_quantities_read_back_as_written(self, resource, qty, text):
         assert format_quantity(resource, qty) == text
