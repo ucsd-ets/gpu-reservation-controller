@@ -142,7 +142,7 @@ one Job.
 | `--time` | the broker's own timer, and `galends/minimum-runtime-seconds` | §7.4, §8 |
 | `--dependency`, `--begin`, `--hold`, QOS and association limits | `galends/admission-hold`, until Slurm would start the job | §5 |
 | a GPU booking in the reservation app | `galends/admission-mode: reservation-id` and `galends/reservation-id` | `--reservation=res-42`, taken over by a job_submit plugin (§4.1). Without the plugin slurmctld looks for a Slurm reservation of that name and refuses the job. |
-| no booking named | `galends/admission-mode: reservation` | The recommended default: wait for one of the user's bookings. `--reservation=on-demand` asks for a lease instead (§4.1). |
+| no booking named | `galends/admission-mode: on-demand` | The recommended default, with a short lease if the user gave no time. `--reservation=wait` waits for one of the user's bookings instead (§4.1). |
 | `--array` | one Job per array task | Each is admitted on its own. |
 | `--het-job`, mixed GPU types | — | Not expressible as one Job. |
 | no GPUs | no `galends/admission-mode` label | The controller admits only GPU Jobs. A labelled Job with no GPU request is not admissible. |
@@ -259,14 +259,14 @@ spec:
 
 ### 4.1 Letting users choose from Slurm
 
-Recommended: **wait for one of the user's bookings unless they say otherwise**,
-and let `--reservation` say otherwise. This is what slurm-mio does.
+Recommended: **on-demand unless the user says otherwise, with a short lease if they
+gave no time**, and let `--reservation` say otherwise. This is what slurm-mio does.
 
 | The user types | Mode | The Job |
 |---|---|---|
-| nothing, or `--reservation=wait` | `reservation` | waits until one of the owner's bookings fits |
+| nothing, or `--reservation=on-demand` | `on-demand` | runs under a lease, which is charged |
 | `--reservation=res-42` | `reservation-id`, with `galends/reservation-id: res-42` | waits for that booking |
-| `--reservation=on-demand` | `on-demand` | runs under a lease, which is charged |
+| `--reservation=wait` | `reservation` | waits until one of the owner's bookings fits |
 
 `--reservation` is the option Slurm users already know for this, and it works the
 same in `sbatch`, `srun`, `salloc`, `#SBATCH` lines and `SBATCH_RESERVATION`. The
@@ -279,10 +279,10 @@ field. In `job_submit.lua`, here with the job's Extra field to carry the note:
 ```lua
 -- Take the choice out of --reservation, before Slurm looks for a reservation of its own
 local function take_reservation(job, text)
-    if text == "" or text == "wait" then
-        job.extra = "mode=reservation"
-    elseif text == "on-demand" then
+    if text == "" or text == "on-demand" then
         job.extra = "mode=on-demand"
+    elseif text == "wait" then
+        job.extra = "mode=reservation"
     else
         local id = text:match("^res%-(%d+)$") or text:match("^(%d+)$")
         if not id then
@@ -296,7 +296,11 @@ local function take_reservation(job, text)
 end
 
 function slurm_job_submit(job, partitions, uid)
-    return take_reservation(job, job.reservation or "wait")
+    -- Slurm fills in the partition's DefaultTime after this. Later nobody can see that the user gave none
+    local untimed = job.time_limit == slurm.NO_VAL and job.time_min == slurm.NO_VAL
+    local rc = take_reservation(job, job.reservation or "on-demand")
+    if rc == slurm.SUCCESS and untimed then job.extra = job.extra .. " untimed=1" end
+    return rc
 end
 
 -- Here no reservation means that it is not being changed, and "" that it is taken away
@@ -311,12 +315,14 @@ the forms above, no option at all, job arrays, and `scontrol update`. Try it aga
 on another version.
 
 - **Merge it into the plugin the site has.** The example overwrites Extra. A broker
-  that keeps other marks there must add to them, in both functions.
+  that keeps other marks there must add to them, in both functions. In the modify
+  function that includes `untimed`, which the example loses: keep it when the
+  reservation changes, and remove it when the user gives a time.
 - **Apply it only to jobs that need a reservation.** The example marks every job.
   One without GPUs, or of a class that anyone can use, gets no
   `galends/admission-mode` label.
 - **The modify function matters too.** Without it,
-  `scontrol update jobid=N reservation=on-demand` is refused as an invalid
+  `scontrol update jobid=N reservation=wait` is refused as an invalid
   reservation. With it, the broker must act on the change: delete the pending Job
   and create it again in the new mode. Refuse the change once the Job is admitted.
 - **A site with Slurm reservations of its own** should take only the forms above
@@ -328,12 +334,17 @@ on another version.
   (`ReservationUnavailable`, `ReservationTooSmall`; §6.2). Show it to the user, or
   the job just looks stuck.
 
-**What the default costs.** Nobody is charged for a lease they did not ask for. But
-the job of a user with no booking that fits waits until they make one or change the
-job, and nothing ends that wait. Say so at submission, together with how to run
-the job on demand, and keep showing the newest Event while it waits (§6.2). A
-broker that uses resources of its own for as long as a job is pending should
-consider a longest wait.
+**What the default costs.** Every job of a user who says nothing is charged. Say so at
+submission, together with how to use a booking. With `wait` as the default nobody
+would be charged unasked, but the job of a user with no booking that fits would
+wait until they act, and nothing ends that wait.
+
+**Give a job without a time a short lease.** Its time limit is only the partition's
+default. A lease that long is dear if the job ends early, because the late-cancellation
+penalty applies after the lease's first two hours (§8). A lease of up to two hours,
+buffer included, never costs more than the time used. slurm-mio asks for one hour and keeps its
+default time limit of 6 hours: after the lease the job goes on, and can be
+preempted. Tell the user both times.
 
 **Ask for a little less than the time limit in `reservation` mode.** The controller
 compares `galends/minimum-runtime-seconds` with what is *left* of an open
@@ -342,12 +353,12 @@ booking. A 4-hour job for a 4-hour booking fits before the booking opens, but is
 another. slurm-mio asks for 15 minutes less than the limit. The price is that the
 end of such a job can fall after the booking's, past its guarantee (§8).
 
-**What to know about `on-demand`.** It uses a booking of the owner's only if that is
+**What else to know about `on-demand`.** It uses a booking of the owner's only if that is
 open, with room for the whole Job and long enough, when the Job is considered. It
 does not wait for one that opens later. A Job that has started under a lease is
 not moved to a booking when that opens, only once the lease's guarantee has run
-out. And a lease that ends early can cost more than the time used (§8), so do not
-tell users that they pay only for the time the job runs.
+out. And a lease longer than two hours that ends early can cost more than the time used,
+so do not tell users that they pay only for the time the job runs.
 
 ---
 
